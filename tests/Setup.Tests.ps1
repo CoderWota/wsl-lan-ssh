@@ -467,3 +467,85 @@ Describe "Firewall rule" {
     }
   }
 }
+
+Describe "Console QuickEdit handling" {
+  It "clears QuickEdit and sets the extended-flags bit" {
+    Get-ConsoleModeWithoutQuickEdit -Mode 0x1F7 | Should -Be 0x1B7
+    Get-ConsoleModeWithoutQuickEdit -Mode 0x07 | Should -Be 0x87
+    Get-ConsoleModeWithoutQuickEdit -Mode ([uint32]::MaxValue) | Should -Be ([uint32]::MaxValue - 0x40)
+  }
+
+  It "does not throw with or without a console, and restores what it changed" {
+    {
+      $saved = Disable-ConsoleQuickEdit
+      Restore-ConsoleInputMode -Mode $saved
+    } | Should -Not -Throw
+  }
+
+  It "ignores a missing saved mode" {
+    { Restore-ConsoleInputMode -Mode $null } | Should -Not -Throw
+  }
+}
+
+Describe "Native command output" {
+  BeforeEach {
+    Mock Write-Host { }
+  }
+
+  It "returns the output without printing it by default" {
+    $output = Invoke-NativeCommand -FilePath "cmd.exe" -Arguments @("/c", "echo", "hello") -Description "echo"
+    $output | Should -Contain "hello"
+    Should -Invoke Write-Host -Times 0 -Exactly
+  }
+
+  It "also prints each line live with -StreamOutput" {
+    $output = Invoke-NativeCommand -FilePath "cmd.exe" -Arguments @("/c", "echo", "hello") -Description "echo" -StreamOutput
+    $output | Should -Contain "hello"
+    Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { $Object -eq "  hello" }
+  }
+
+  It "includes the output in the error when the command fails" {
+    { Invoke-NativeCommand -FilePath "cmd.exe" -Arguments @("/c", "echo", "broken&&", "exit", "/b", "3") -Description "failing echo" } |
+      Should -Throw -ExpectedMessage "*failing echo failed with exit code 3*broken*"
+  }
+}
+
+Describe "LAN adapter selection failure message" {
+  BeforeAll {
+    function New-FakeIpConfiguration {
+      param([string]$Alias, [int]$Index, [string]$Address, [string]$Gateway, [string]$Category, [string]$Status = "Up")
+      [pscustomobject]@{
+        InterfaceAlias = $Alias
+        InterfaceIndex = $Index
+        IPv4Address = [pscustomobject]@{ IPAddress = $Address }
+        IPv4DefaultGateway = if ($Gateway) { [pscustomobject]@{ NextHop = $Gateway } } else { $null }
+        NetAdapter = [pscustomobject]@{ Status = $Status }
+        NetProfile = [pscustomobject]@{ Name = "Network 4"; NetworkCategory = $Category }
+      }
+    }
+  }
+
+  It "names Public adapters and explains how to mark the network Private" {
+    $configs = @(
+      (New-FakeIpConfiguration -Alias "Wi-Fi" -Index 14 -Address "192.0.2.13" -Gateway "192.0.2.1" -Category "Public"),
+      (New-FakeIpConfiguration -Alias "vEthernet (WSL)" -Index 23 -Address "198.51.100.1" -Gateway "" -Category "Public")
+    )
+    $message = Get-TrustedLanFailureMessage -Configurations $configs
+    $message | Should -Match "Wi-Fi \(InterfaceIndex 14, IPv4 192\.0\.2\.13"
+    $message | Should -Match "Set-NetConnectionProfile -InterfaceIndex 14 -NetworkCategory Private"
+    $message | Should -Not -Match "vEthernet"
+    $message | Should -Match "cafe, hotel"
+  }
+
+  It "mentions the requested address when -ListenAddress was given" {
+    $configs = @(New-FakeIpConfiguration -Alias "Ethernet" -Index 7 -Address "192.0.2.20" -Gateway "192.0.2.1" -Category "Public")
+    Get-TrustedLanFailureMessage -Configurations $configs -ListenAddress "192.0.2.20" | Should -Match "ListenAddress '192\.0\.2\.20'"
+  }
+
+  It "asks to check the connection when no adapter is connected at all" {
+    $configs = @(New-FakeIpConfiguration -Alias "Ethernet" -Index 7 -Address "192.0.2.20" -Gateway "192.0.2.1" -Category "Public" -Status "Disconnected")
+    $message = Get-TrustedLanFailureMessage -Configurations $configs
+    $message | Should -Match "connected to your local network"
+    $message | Should -Not -Match "Set-NetConnectionProfile"
+  }
+}

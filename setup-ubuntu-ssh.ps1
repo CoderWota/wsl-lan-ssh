@@ -51,6 +51,93 @@ function Initialize-ConsolePresentation {
 
 Initialize-ConsolePresentation
 
+function Get-ConsoleModeWithoutQuickEdit {
+  # ENABLE_QUICK_EDIT_MODE (0x40) only takes effect together with ENABLE_EXTENDED_FLAGS (0x80).
+  param([Parameter(Mandatory = $true)][uint32]$Mode)
+
+  # Spelled out because PowerShell 5.1 reads hex literals such as 0xFFFFFFBF as negative Int32 values.
+  $allButQuickEdit = [uint64]([uint32]::MaxValue - 0x40)
+  return [uint32](([uint64]$Mode -bor 0x80) -band $allButQuickEdit)
+}
+
+function Disable-ConsoleQuickEdit {
+  # In the classic console window a click starts a text selection, and while a selection is active
+  # every program writing to the window is paused until Enter or Esc is pressed. A stray click could
+  # therefore stall setup indefinitely in the middle of a step. Returns the previous input mode so it
+  # can be restored, or $null when there is no console whose mode can be changed.
+  if (-not [Environment]::UserInteractive -or $Host.Name -ne "ConsoleHost") {
+    return $null
+  }
+
+  try {
+    if (-not ("WslSshLanConsoleMode" -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class WslSshLanConsoleMode
+{
+    private const int StdInputHandle = -10;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+
+    private static IntPtr GetInputHandle()
+    {
+        IntPtr handle = GetStdHandle(StdInputHandle);
+        return handle == new IntPtr(-1) ? IntPtr.Zero : handle;
+    }
+
+    public static bool TryGetInputMode(out uint mode)
+    {
+        mode = 0;
+        IntPtr handle = GetInputHandle();
+        return handle != IntPtr.Zero && GetConsoleMode(handle, out mode);
+    }
+
+    public static bool TrySetInputMode(uint mode)
+    {
+        IntPtr handle = GetInputHandle();
+        return handle != IntPtr.Zero && SetConsoleMode(handle, mode);
+    }
+}
+'@
+    }
+
+    $mode = [uint32]0
+    if (-not [WslSshLanConsoleMode]::TryGetInputMode([ref]$mode)) {
+      return $null
+    }
+    $newMode = Get-ConsoleModeWithoutQuickEdit -Mode $mode
+    if ($newMode -ne $mode -and [WslSshLanConsoleMode]::TrySetInputMode($newMode)) {
+      return $mode
+    }
+  } catch {
+    Write-Verbose "Console QuickEdit mode was left unchanged. $($_.Exception.Message)"
+  }
+  return $null
+}
+
+function Restore-ConsoleInputMode {
+  param([AllowNull()][object]$Mode)
+
+  if ($null -eq $Mode) {
+    return
+  }
+  try {
+    # Keep ENABLE_EXTENDED_FLAGS so the QuickEdit bit of the saved mode is applied as well.
+    [void][WslSshLanConsoleMode]::TrySetInputMode([uint32]([uint64]$Mode -bor 0x80))
+  } catch {
+    Write-Verbose "Console input mode could not be restored. $($_.Exception.Message)"
+  }
+}
+
 function Write-SetupStatus {
   param(
     [Parameter(Mandatory = $true)][int]$Step,
@@ -326,15 +413,29 @@ function Invoke-NativeCommand {
     [Parameter(Mandatory = $true)][string]$FilePath,
     [Parameter(Mandatory = $true)][string[]]$Arguments,
     [Parameter(Mandatory = $true)][string]$Description,
-    [string]$InputText
+    [string]$InputText,
+    # Also print each output line as it arrives, for long-running commands such as apt-get.
+    [switch]$StreamOutput
   )
 
-  $output = if ($PSBoundParameters.ContainsKey("InputText")) {
-    $InputText | & $FilePath @Arguments 2>&1
-  } else {
-    & $FilePath @Arguments 2>&1
+  $outputLines = [System.Collections.Generic.List[string]]::new()
+  $collectLine = {
+    process {
+      $line = ConvertFrom-NativeCommandText -Value $_
+      if ($null -ne $line) {
+        $outputLines.Add($line)
+        if ($StreamOutput -and -not [string]::IsNullOrWhiteSpace($line)) {
+          Write-Host "  $line"
+        }
+      }
+    }
   }
-  $normalizedOutput = @($output | ForEach-Object { ConvertFrom-NativeCommandText -Value $_ })
+  if ($PSBoundParameters.ContainsKey("InputText")) {
+    $InputText | & $FilePath @Arguments 2>&1 | & $collectLine
+  } else {
+    & $FilePath @Arguments 2>&1 | & $collectLine
+  }
+  $normalizedOutput = $outputLines.ToArray()
   $exitCode = $LASTEXITCODE
   if ($exitCode -ne 0) {
     $message = $normalizedOutput -join [Environment]::NewLine
@@ -350,7 +451,8 @@ function Invoke-NativeCommandWithHeartbeat {
     [Parameter(Mandatory = $true)][string[]]$Arguments,
     [Parameter(Mandatory = $true)][string]$Description,
     [Parameter(Mandatory = $true)][string]$HeartbeatMessage,
-    [int]$HeartbeatIntervalSeconds = 20
+    [int]$HeartbeatIntervalSeconds = 20,
+    [switch]$StreamOutput
   )
 
   $sourceIdentifier = "SetupHeartbeat_$([Guid]::NewGuid().ToString('N'))"
@@ -364,7 +466,7 @@ function Invoke-NativeCommandWithHeartbeat {
     }
     $timer.Start()
 
-    return Invoke-NativeCommand -FilePath $FilePath -Arguments $Arguments -Description $Description
+    return Invoke-NativeCommand -FilePath $FilePath -Arguments $Arguments -Description $Description -StreamOutput:$StreamOutput
   } finally {
     if ($null -ne $timer) {
       $timer.Stop()
@@ -1170,17 +1272,13 @@ function Install-LinuxBootstrapPackages {
   $scriptContent = Get-LinuxPackageInstallScriptContent -TemplatePath $TemplatePath -RequiredBasePackages $RequiredBasePackages -BootstrapPackages $BootstrapPackages
   Write-LinuxTextFile -DistroName $DistroName -Path $scriptPath -Text $scriptContent -DirectoryMode "700" -FileMode "700"
 
-  $output = Invoke-NativeCommandWithHeartbeat `
+  # apt-get output is printed live; the heartbeat covers quiet stretches such as large downloads.
+  Invoke-NativeCommandWithHeartbeat `
     -FilePath "wsl.exe" `
     -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/bin/sh", $scriptPath) `
     -Description "Install Ubuntu bootstrap packages" `
-    -HeartbeatMessage "Step 6 detail: Ubuntu package installation is still running inside WSL. Please wait..."
-
-  foreach ($line in $output) {
-    if (-not [string]::IsNullOrWhiteSpace($line)) {
-      Write-Output $line
-    }
-  }
+    -HeartbeatMessage "Step 6 detail: Ubuntu package installation is still running inside WSL. Please wait..." `
+    -StreamOutput | Out-Null
 }
 
 function Initialize-LinuxBootstrapConfiguration {
@@ -1241,6 +1339,42 @@ function Get-TrustedLanCandidate {
         IPAddress = $_.IPv4Address.IPAddress
       }
     }
+}
+
+function Get-TrustedLanFailureMessage {
+  # Explains why no adapter qualified. The usual cause is a home network that Windows classified as
+  # Public, which setup deliberately never serves, so the message says how to change that safely.
+  param(
+    [AllowEmptyCollection()][object[]]$Configurations = @(),
+    [string]$ListenAddress
+  )
+
+  $intro = if ([string]::IsNullOrWhiteSpace($ListenAddress)) {
+    "Could not find a network adapter to serve SSH on. Setup only uses an adapter that is connected, has a default gateway, and is on a Private or Domain network."
+  } else {
+    "ListenAddress '$ListenAddress' is not on a connected adapter that has a default gateway and is on a Private or Domain network."
+  }
+
+  $publicAdapters = @($Configurations | Where-Object {
+      $_.IPv4DefaultGateway -and
+      $_.NetAdapter.Status -eq "Up" -and
+      $_.NetProfile.NetworkCategory -eq "Public"
+    })
+  if ($publicAdapters.Count -eq 0) {
+    return "$intro Check that this PC is connected to your local network, then rerun setup."
+  }
+
+  $lines = [System.Collections.Generic.List[string]]::new()
+  $lines.Add($intro)
+  $lines.Add("These adapters are connected, but Windows treats their network as Public, where setup never opens SSH:")
+  foreach ($adapter in $publicAdapters) {
+    $lines.Add("  - $($adapter.InterfaceAlias) (InterfaceIndex $($adapter.InterfaceIndex), IPv4 $(@($adapter.IPv4Address.IPAddress) -join ', '), network '$($adapter.NetProfile.Name)')")
+  }
+  $lines.Add("If this is your own home or office network, mark it as Private and rerun setup:")
+  $lines.Add("  Settings > Network & internet > your Wi-Fi or Ethernet connection > Network profile type > Private network")
+  $lines.Add("  or, in an elevated PowerShell: Set-NetConnectionProfile -InterfaceIndex $($publicAdapters[0].InterfaceIndex) -NetworkCategory Private")
+  $lines.Add("Do not do this on a shared network such as cafe, hotel or airport Wi-Fi.")
+  return $lines -join [Environment]::NewLine
 }
 
 function Test-WslFeatureEnabled {
@@ -1829,6 +1963,11 @@ $wslConfigPath = Join-Path $env:USERPROFILE ".wslconfig"
 $wslConfigHadExistingFile = Test-Path -LiteralPath $wslConfigPath
 $wslConfigBackupContent = Read-TextFileIfPresent -Path $wslConfigPath
 
+$savedConsoleInputMode = Disable-ConsoleQuickEdit
+# The rest of the main flow sits inside this try (not re-indented) so that the finally at the end of
+# the file restores the console mode on every exit path, including the early returns and errors.
+try {
+
 Write-SetupStatus -Step 1 -Message "Checking Windows prerequisites and WSL features."
 $rebootNeeded = Enable-WslFeaturesIfNeeded
 $currentUser = $null
@@ -1875,7 +2014,7 @@ if ($legacyProgramDataScriptPath -ne $programDataScriptPath -and (Test-Path -Lit
 if ([string]::IsNullOrWhiteSpace($ListenAddress)) {
   $candidates = @(Get-TrustedLanCandidate)
   if ($candidates.Count -lt 1) {
-    throw "Could not auto-select a trusted LAN IPv4. Rerun with -ListenAddress."
+    throw (Get-TrustedLanFailureMessage -Configurations @(Get-NetIPConfiguration))
   }
   if ($candidates.Count -gt 1) {
     $details = $candidates | ForEach-Object { "$($_.InterfaceAlias): $($_.IPAddress)" }
@@ -1885,7 +2024,7 @@ if ([string]::IsNullOrWhiteSpace($ListenAddress)) {
 } else {
   $matchedCandidate = Get-TrustedLanCandidate | Where-Object { $_.IPAddress -eq $ListenAddress } | Select-Object -First 1
   if (-not $matchedCandidate) {
-    throw "ListenAddress '$ListenAddress' is not an active trusted LAN IPv4 on this machine."
+    throw (Get-TrustedLanFailureMessage -Configurations @(Get-NetIPConfiguration) -ListenAddress $ListenAddress)
   }
   $listenConfig = $matchedCandidate
 }
@@ -2137,4 +2276,8 @@ catch {
     Write-Warning "Rollback encountered an issue: $($_.Exception.Message)"
   }
   throw
+}
+
+} finally {
+  Restore-ConsoleInputMode -Mode $savedConsoleInputMode
 }

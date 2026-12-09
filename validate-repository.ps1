@@ -152,7 +152,9 @@ $setupScriptChecks = @(
   "Initialize-RelayDirectories",
   "Write-SecureRelayScript",
   "Start-ScheduledTask",
-  "Assert-LinuxSshdEffectiveConfig"
+  "Assert-LinuxSshdEffectiveConfig",
+  "Disable-ConsoleQuickEdit",
+  "Restore-ConsoleInputMode -Mode `$savedConsoleInputMode"
 )
 foreach ($needle in $setupScriptChecks) {
   Assert-Condition -Condition ($setupContent -match [regex]::Escape($needle)) -Message "setup-ubuntu-ssh.ps1 must contain '$needle'."

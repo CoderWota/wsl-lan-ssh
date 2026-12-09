@@ -203,6 +203,25 @@ ssh-keygen -R "[<host-lan-ip>]:2222"
 ssh -p 2222 ubuntu@<host-lan-ip>
 ```
 
+### Setup seems stuck and prints nothing
+
+In the classic PowerShell console window, clicking inside the window starts a text selection, and the title changes to start with **Select**. While a selection is active, Windows pauses every program that writes to that window until you press **Enter** or **Esc**.
+
+Setup switches this click-to-select mode (QuickEdit) off while it runs and restores it at the end, so a stray click cannot pause it. Other scripts, including uninstall, can still be paused this way: press **Esc** and they continue. While setup runs you can still copy text through the window menu (click the icon in the top-left corner, then **Edit > Mark**).
+
+### Setup cannot find a network adapter to serve SSH on
+
+Setup only exposes SSH on an adapter that is connected, has a default gateway, and is on a **Private** or **Domain** network. Windows often marks a new Wi-Fi or Ethernet network as **Public**, and setup never opens SSH there. The error lists the adapters it skipped for this reason.
+
+If it is your own home or office network, mark it as Private and rerun setup. Either use **Settings > Network & internet > your connection > Network profile type > Private network**, or run this in an elevated PowerShell window:
+
+```powershell
+Get-NetConnectionProfile                                             # find the InterfaceIndex
+Set-NetConnectionProfile -InterfaceIndex <index> -NetworkCategory Private
+```
+
+Do not do this on a shared network such as cafe, hotel or airport Wi-Fi. Passing `-ListenAddress` does not bypass this check.
+
 ### Setup cannot prompt for a password
 
 If setup is running in a hidden or non-interactive context, pass `-LinuxPassword` explicitly:
