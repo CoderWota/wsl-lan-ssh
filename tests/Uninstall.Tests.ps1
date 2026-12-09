@@ -29,6 +29,12 @@ Describe "Uninstall helpers" {
 Describe "Uninstall script" -Skip:(-not $IsAdministrator) {
   BeforeAll {
     $script:OriginalProgramData = $env:ProgramData
+
+    function Get-WslCall {
+      if (Test-Path -LiteralPath "TestDrive:\wsl-calls.log") {
+        @(Get-Content -LiteralPath "TestDrive:\wsl-calls.log")
+      }
+    }
   }
 
   BeforeEach {
@@ -50,9 +56,11 @@ Describe "Uninstall script" -Skip:(-not $IsAdministrator) {
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $repoCopy "manifest.json") -Encoding UTF8
     $script:ScriptUnderTest = Join-Path $repoCopy "uninstall-ubuntu-ssh.ps1"
 
-    $script:WslCalls = [System.Collections.Generic.List[string]]::new()
+    # Calls are logged to a TestDrive: file rather than a variable: the mock body runs from inside the
+    # uninstall script, where $script: is that script's scope, so a test variable is not visible there.
+    Remove-Item -LiteralPath "TestDrive:\wsl-calls.log" -ErrorAction SilentlyContinue
     Mock wsl.exe {
-      $script:WslCalls.Add(($args -join " "))
+      Add-Content -LiteralPath "TestDrive:\wsl-calls.log" -Value ($args -join " ") -WhatIf:$false
       $global:LASTEXITCODE = 0
       if ($args -contains "-l") { return "Ubuntu" }
     }
@@ -79,7 +87,9 @@ Describe "Uninstall script" -Skip:(-not $IsAdministrator) {
 
     Should -Invoke Unregister-ScheduledTask -Times 0 -Exactly
     Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
-    ($WslCalls | Where-Object { $_ -match "--unregister|--terminate|--export" }) | Should -BeNullOrEmpty
+    $wslCalls = Get-WslCall
+    $wslCalls | Should -Contain "-l -q"
+    ($wslCalls | Where-Object { $_ -match "--unregister|--terminate|--export" }) | Should -BeNullOrEmpty
     Test-Path -LiteralPath $RelayDir | Should -BeTrue
   }
 
@@ -88,7 +98,7 @@ Describe "Uninstall script" -Skip:(-not $IsAdministrator) {
 
     Should -Invoke Unregister-ScheduledTask -Times 1 -Exactly
     Should -Invoke Remove-NetFirewallRule -Times 1 -Exactly
-    ($WslCalls | Where-Object { $_ -match "--unregister" }) | Should -BeNullOrEmpty
+    (Get-WslCall | Where-Object { $_ -match "--unregister" }) | Should -BeNullOrEmpty
     Test-Path -LiteralPath $RelayDir | Should -BeFalse
   }
 
@@ -96,8 +106,9 @@ Describe "Uninstall script" -Skip:(-not $IsAdministrator) {
     $exportPath = Join-Path $Sandbox "backup.tar"
     & $ScriptUnderTest -Force -ExportPath $exportPath | Out-Null
 
-    $exportIndex = [array]::FindIndex($WslCalls.ToArray(), [Predicate[string]] { param($call) $call -match "^--export Ubuntu" })
-    $unregisterIndex = [array]::FindIndex($WslCalls.ToArray(), [Predicate[string]] { param($call) $call -eq "--unregister Ubuntu" })
+    $wslCalls = [string[]](Get-WslCall)
+    $exportIndex = [array]::FindIndex($wslCalls, [Predicate[string]] { param($call) $call -match "^--export Ubuntu" })
+    $unregisterIndex = [array]::FindIndex($wslCalls, [Predicate[string]] { param($call) $call -eq "--unregister Ubuntu" })
     $exportIndex | Should -BeGreaterOrEqual 0
     $unregisterIndex | Should -BeGreaterThan $exportIndex
   }

@@ -19,9 +19,10 @@ function Initialize-Utf8Output {
   } catch {
     Write-Verbose "Console UTF-8 initialization was skipped. $($_.Exception.Message)"
   }
-  Set-Variable -Scope Script -Name OutputEncoding -Value $utf8
+  # -WhatIf:$false: these are in-process settings, not system changes, and must apply under -WhatIf too.
+  Set-Variable -Scope Script -Name OutputEncoding -Value $utf8 -WhatIf:$false
   if (-not (Get-Variable -Scope Script -Name PSDefaultParameterValues -ErrorAction SilentlyContinue)) {
-    Set-Variable -Scope Script -Name PSDefaultParameterValues -Value @{}
+    Set-Variable -Scope Script -Name PSDefaultParameterValues -Value @{} -WhatIf:$false
   }
   $script:PSDefaultParameterValues["Out-File:Encoding"] = "utf8"
   $script:PSDefaultParameterValues["Set-Content:Encoding"] = "utf8"
@@ -259,7 +260,7 @@ Invoke-UninstallStep -Name "Remove firewall rule" -Action {
   $displayName = Get-FirewallRuleDisplayName -Port $manifest.sshPort
   $rules = @(Get-NetFirewallRule -DisplayName $displayName -ErrorAction SilentlyContinue)
   if ($rules.Count -gt 0 -and $PSCmdlet.ShouldProcess($displayName, "Remove firewall rule")) {
-    $rules | Remove-NetFirewallRule
+    Remove-NetFirewallRule -DisplayName $displayName
   }
 }
 
