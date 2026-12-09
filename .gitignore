@@ -1,4 +1,5 @@
-state/setup-state.json
-state/*.log
+# Machine-specific runtime state (contains LAN addresses, Windows account names, .wslconfig backups)
+state/*
+!state/.gitkeep
 .DS_Store
 Thumbs.db

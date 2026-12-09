@@ -4,7 +4,9 @@ param(
   [securestring]$LinuxPassword,
   [switch]$ResetLinuxPassword,
   [switch]$AllowConsolePasswordPrompt,
-  [switch]$ShowProgressBar
+  [switch]$ShowProgressBar,
+  [string]$AuthorizedKeysPath,
+  [switch]$AllowPasswordAuth
 )
 
 $ErrorActionPreference = "Stop"
@@ -118,10 +120,166 @@ function Write-Utf8TextFile {
   [System.IO.File]::WriteAllText($Path, $Text, [System.Text.UTF8Encoding]::new($false))
 }
 
-function ConvertTo-TemplateTokenValue {
+function ConvertTo-PowerShellStringLiteral {
   param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
 
-  return $Text.Replace('"', '""')
+  # Single-quoted PowerShell strings never expand $ or backticks. PowerShell also treats the
+  # typographic quotes U+2018..U+201B as single quotes, so all of them are doubled.
+  $escaped = [System.Text.StringBuilder]::new()
+  foreach ($character in $Text.ToCharArray()) {
+    $codePoint = [int]$character
+    if ($character -eq "'" -or ($codePoint -ge 0x2018 -and $codePoint -le 0x201B)) {
+      [void]$escaped.Append($character)
+    }
+    [void]$escaped.Append($character)
+  }
+
+  return "'" + $escaped.ToString() + "'"
+}
+
+function Test-PathWithinRoot {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Root
+  )
+
+  $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + '\'
+  $fullPath = [System.IO.Path]::GetFullPath($Path)
+  return $fullPath.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-Ipv4CidrText {
+  param([AllowEmptyString()][string]$Text)
+
+  if ($Text -notmatch '^(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})$') {
+    return $false
+  }
+
+  $address = $null
+  if (-not [System.Net.IPAddress]::TryParse($matches[1], [ref]$address)) {
+    return $false
+  }
+
+  return ([int]$matches[2] -ge 0 -and [int]$matches[2] -le 32)
+}
+
+function Test-LinuxUserName {
+  param([AllowEmptyString()][string]$Name)
+
+  return $Name -cmatch '^[a-z_][a-z0-9_-]{0,31}$'
+}
+
+function Get-ManifestValidationErrors {
+  param(
+    [Parameter(Mandatory = $true)]$Manifest,
+    [Parameter(Mandatory = $true)][string]$ScriptRoot,
+    [Parameter(Mandatory = $true)][string]$ProgramDataRoot
+  )
+
+  $problems = [System.Collections.Generic.List[string]]::new()
+  $names = @($Manifest.PSObject.Properties.Name)
+
+  $requiredFields = @(
+    "distroName", "setupDefaultsPath", "linuxSecurityProfilePath", "linuxSetupConfigPath",
+    "linuxPackageInstallTemplatePath", "relayTypeDefinitionTemplatePath", "relayPowerShellScriptTemplatePath",
+    "linuxBootstrapPackages", "sshPort", "wslMemoryLimit", "vmIdleTimeoutMs", "relayIdleShutdownSeconds",
+    "programDataScriptPath", "relayTaskName", "relayRunLevel", "relayMaxConnections", "relayMaxConnectionsPerIp",
+    "relayNewConnectionsPerIpPerMinute", "relayAllowedRemoteCidrs"
+  )
+  foreach ($field in $requiredFields) {
+    if ($names -notcontains $field) {
+      $problems.Add("manifest.json is missing '$field'.")
+    }
+  }
+  if ($problems.Count -gt 0) {
+    return $problems.ToArray()
+  }
+
+  $integerRanges = [ordered]@{
+    sshPort = @(1024, 65535)
+    vmIdleTimeoutMs = @(1000, 86400000)
+    relayIdleShutdownSeconds = @(30, 604800)
+    relayMaxConnections = @(1, 1024)
+    relayMaxConnectionsPerIp = @(1, 1024)
+    relayNewConnectionsPerIpPerMinute = @(1, 6000)
+  }
+  foreach ($field in $integerRanges.Keys) {
+    $value = $Manifest.$field
+    $range = $integerRanges[$field]
+    if (-not ($value -is [int] -or $value -is [long]) -or $value -lt $range[0] -or $value -gt $range[1]) {
+      $problems.Add("manifest.json '$field' must be an integer between $($range[0]) and $($range[1]).")
+    }
+  }
+
+  $patternChecks = [ordered]@{
+    distroName = '^[A-Za-z0-9._-]{1,64}$'
+    relayTaskName = '^[A-Za-z0-9 ._-]{1,100}$'
+    wslMemoryLimit = '^[1-9][0-9]{0,5}(MB|GB)$'
+    relayRunLevel = '^(Limited|Highest)$'
+  }
+  foreach ($field in $patternChecks.Keys) {
+    $value = $Manifest.$field
+    if (-not ($value -is [string]) -or $value -cnotmatch $patternChecks[$field]) {
+      $problems.Add("manifest.json '$field' has an invalid value.")
+    }
+  }
+
+  $linuxSetupConfigPath = [string]$Manifest.linuxSetupConfigPath
+  if ($linuxSetupConfigPath -cnotmatch '^/[A-Za-z0-9._/-]+$' -or $linuxSetupConfigPath -match '(^|/)\.\.(/|$)') {
+    $problems.Add("manifest.json 'linuxSetupConfigPath' must be an absolute Linux path without '..'.")
+  }
+
+  $programDataScriptPath = [string]$Manifest.programDataScriptPath
+  if ([string]::IsNullOrWhiteSpace($programDataScriptPath) -or
+      -not [System.IO.Path]::IsPathRooted($programDataScriptPath) -or
+      $programDataScriptPath -notmatch '\.ps1$' -or
+      -not (Test-PathWithinRoot -Path $programDataScriptPath -Root $ProgramDataRoot)) {
+    $problems.Add("manifest.json 'programDataScriptPath' must be a .ps1 file under $ProgramDataRoot.")
+  } elseif ((Split-Path -Parent ([System.IO.Path]::GetFullPath($programDataScriptPath))).TrimEnd('\') -ieq [System.IO.Path]::GetFullPath($ProgramDataRoot).TrimEnd('\')) {
+    $problems.Add("manifest.json 'programDataScriptPath' must live in a dedicated subdirectory of $ProgramDataRoot.")
+  }
+
+  foreach ($field in @("setupDefaultsPath", "linuxSecurityProfilePath", "linuxPackageInstallTemplatePath", "relayTypeDefinitionTemplatePath", "relayPowerShellScriptTemplatePath")) {
+    $relativePath = [string]$Manifest.$field
+    if ([string]::IsNullOrWhiteSpace($relativePath) -or [System.IO.Path]::IsPathRooted($relativePath) -or
+        -not (Test-PathWithinRoot -Path (Join-Path $ScriptRoot $relativePath) -Root $ScriptRoot)) {
+      $problems.Add("manifest.json '$field' must be a relative path inside the repository.")
+    }
+  }
+
+  $packages = @($Manifest.linuxBootstrapPackages)
+  if ($packages.Count -lt 1) {
+    $problems.Add("manifest.json 'linuxBootstrapPackages' must not be empty.")
+  }
+  foreach ($packageName in $packages) {
+    if (-not ($packageName -is [string]) -or $packageName -cnotmatch '^[a-z0-9][a-z0-9+.-]*$') {
+      $problems.Add("manifest.json contains an invalid Linux package name: $packageName")
+    }
+  }
+
+  foreach ($cidr in @($Manifest.relayAllowedRemoteCidrs)) {
+    if ($null -eq $cidr) {
+      continue
+    }
+    if (-not (Test-Ipv4CidrText -Text ([string]$cidr))) {
+      $problems.Add("manifest.json 'relayAllowedRemoteCidrs' contains an invalid IPv4 CIDR: $cidr")
+    }
+  }
+
+  return $problems.ToArray()
+}
+
+function Assert-ManifestValues {
+  param(
+    [Parameter(Mandatory = $true)]$Manifest,
+    [Parameter(Mandatory = $true)][string]$ScriptRoot,
+    [Parameter(Mandatory = $true)][string]$ProgramDataRoot
+  )
+
+  $problems = @(Get-ManifestValidationErrors -Manifest $Manifest -ScriptRoot $ScriptRoot -ProgramDataRoot $ProgramDataRoot)
+  if ($problems.Count -gt 0) {
+    throw ("manifest.json failed validation:" + [Environment]::NewLine + ($problems -join [Environment]::NewLine))
+  }
 }
 
 function ConvertTo-LinuxPackageTokenList {
@@ -226,7 +384,7 @@ function Test-LinuxPathPresent {
   )
 
   try {
-    Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--user", "root", "--exec", "/bin/test", "-f", $Path) -Description "Check Linux path '$Path'"
+    Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/bin/test", "-f", $Path) -Description "Check Linux path '$Path'"
     return $true
   } catch {
     Write-Verbose "Linux path '$Path' is not present in distro '$DistroName'."
@@ -240,8 +398,8 @@ function Read-LinuxTextFile {
     [Parameter(Mandatory = $true)][string]$Path
   )
 
-  $content = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--user", "root", "--exec", "/bin/cat", $Path) -Description "Read Linux file '$Path'"
-  return (@($content) -join [Environment]::NewLine)
+  $content = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/bin/cat", $Path) -Description "Read Linux file '$Path'"
+  return (@($content) -join "`n")
 }
 
 function Write-LinuxTextFile {
@@ -250,8 +408,15 @@ function Write-LinuxTextFile {
     [Parameter(Mandatory = $true)][string]$Path,
     [Parameter(Mandatory = $true)][string]$Text,
     [string]$DirectoryMode,
-    [string]$FileMode
+    [string]$FileMode,
+    [string]$RunAsUser = "root"
   )
+
+  foreach ($mode in @($DirectoryMode, $FileMode)) {
+    if (-not [string]::IsNullOrEmpty($mode) -and $mode -notmatch '^[0-7]{3,4}$') {
+      throw "Invalid Linux file mode '$mode'."
+    }
+  }
 
   $directory = if ($Path -match '^(.+)/[^/]+$') { $matches[1] } else { "." }
   $base64Text = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Text))
@@ -266,7 +431,7 @@ function Write-LinuxTextFile {
   if ($PSBoundParameters.ContainsKey("FileMode") -and -not [string]::IsNullOrWhiteSpace($FileMode)) {
     $shellCommand += "; /bin/chmod $FileMode $quotedPath"
   }
-  Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--user", "root", "--exec", "/bin/sh", "-c", $shellCommand) -Description "Write Linux file '$Path'"
+  Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", $RunAsUser, "--exec", "/bin/sh", "-c", $shellCommand) -Description "Write Linux file '$Path'"
 }
 
 function Get-DefaultSetupProfile {
@@ -342,7 +507,7 @@ function Get-LinuxPasswordStatusMessage {
     }
   }
 
-  if ($CandidateText -ne $ConfirmText) {
+  if ($CandidateText -cne $ConfirmText) {
     return [pscustomobject]@{
       IsReady = $false
       Message = "The two password entries do not match yet."
@@ -382,7 +547,7 @@ function Read-GuiLinuxPassword {
   $introLabel = [System.Windows.Forms.Label]::new()
   $introLabel.Location = [System.Drawing.Point]::new(16, 16)
   $introLabel.Size = [System.Drawing.Size]::new(488, 58)
-  $introLabel.Text = "Enter a password for Linux user '$LinuxUser'. This dialog keeps the password visible by default so you can verify it before the script writes anything."
+  $introLabel.Text = "Enter a password for Linux user '$LinuxUser'. It is used for sudo, and for SSH only when password login is enabled. Untick 'Hide characters' to check what you typed."
   $form.Controls.Add($introLabel)
 
   $passwordLabel = [System.Windows.Forms.Label]::new()
@@ -394,7 +559,7 @@ function Read-GuiLinuxPassword {
   $passwordBox = [System.Windows.Forms.TextBox]::new()
   $passwordBox.Location = [System.Drawing.Point]::new(16, 102)
   $passwordBox.Size = [System.Drawing.Size]::new(488, 24)
-  $passwordBox.UseSystemPasswordChar = $false
+  $passwordBox.UseSystemPasswordChar = $true
   $passwordBox.ImeMode = [System.Windows.Forms.ImeMode]::Disable
   $form.Controls.Add($passwordBox)
 
@@ -407,7 +572,7 @@ function Read-GuiLinuxPassword {
   $confirmBox = [System.Windows.Forms.TextBox]::new()
   $confirmBox.Location = [System.Drawing.Point]::new(16, 156)
   $confirmBox.Size = [System.Drawing.Size]::new(488, 24)
-  $confirmBox.UseSystemPasswordChar = $false
+  $confirmBox.UseSystemPasswordChar = $true
   $confirmBox.ImeMode = [System.Windows.Forms.ImeMode]::Disable
   $form.Controls.Add($confirmBox)
 
@@ -415,7 +580,7 @@ function Read-GuiLinuxPassword {
   $showPasswordCheckBox.Location = [System.Drawing.Point]::new(16, 194)
   $showPasswordCheckBox.Size = [System.Drawing.Size]::new(210, 24)
   $showPasswordCheckBox.Text = "Hide characters while typing"
-  $showPasswordCheckBox.Checked = $false
+  $showPasswordCheckBox.Checked = $true
   $form.Controls.Add($showPasswordCheckBox)
 
   $statusLabel = [System.Windows.Forms.Label]::new()
@@ -507,12 +672,15 @@ function Read-InteractiveLinuxPassword {
     $confirmText = Convert-SecureStringToPlainText -SecureString $confirmSecure
 
     $validationError = Get-LinuxPasswordValidationError -CandidateText $passwordText
+    $entriesMatch = $passwordText -ceq $confirmText
+    $passwordText = $null
+    $confirmText = $null
     if ($validationError) {
       Write-Warning $validationError
       continue
     }
 
-    if ($passwordText -ne $confirmText) {
+    if (-not $entriesMatch) {
       Write-Warning "The Linux password entries did not match. Try again."
       continue
     }
@@ -547,8 +715,8 @@ function Read-OrCreate-SetupProfile {
     $defaults.linuxUser
   }
 
-  if ($linuxUser -notmatch '^[a-z_][a-z0-9_-]*$') {
-    throw "linuxUser in $Path must match the standard Linux account pattern [a-z_][a-z0-9_-]*."
+  if (-not (Test-LinuxUserName -Name $linuxUser)) {
+    throw "linuxUser in $Path must match the standard Linux account pattern [a-z_][a-z0-9_-]{0,31}."
   }
 
   $normalizedConfig = [ordered]@{
@@ -574,6 +742,7 @@ function Read-OrCreate-SetupProfile {
   if ($PSBoundParameters.ContainsKey("LinuxPassword")) {
     $providedCandidateText = Convert-SecureStringToPlainText -SecureString $LinuxPassword
     $validationError = Get-LinuxPasswordValidationError -CandidateText $providedCandidateText
+    $providedCandidateText = $null
     if ($validationError) {
       throw $validationError
     }
@@ -621,7 +790,7 @@ function Test-LinuxUserPresent {
   )
 
   try {
-    Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--user", "root", "--exec", "/usr/bin/id", "-u", $LinuxUser) -Description "Check Linux user '$LinuxUser'"
+    Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/usr/bin/id", "-u", $LinuxUser) -Description "Check Linux user '$LinuxUser'"
     return $true
   } catch {
     Write-Verbose "Linux user '$LinuxUser' is not present in distro '$DistroName'."
@@ -636,45 +805,68 @@ function Get-LinuxPasswordHash {
     [string]$Salt
   )
 
-  $plainPassword = Convert-SecureStringToPlainText -SecureString $PasswordSecure
-  $opensslArguments = @("--distribution", $DistroName, "--user", "root", "--exec", "/usr/bin/openssl", "passwd", "-6")
-  if (-not [string]::IsNullOrWhiteSpace($Salt)) {
-    $opensslArguments += @("-salt", $Salt)
+  $hasSalt = -not [string]::IsNullOrWhiteSpace($Salt)
+  if ($hasSalt -and $Salt -cnotmatch '^[A-Za-z0-9./]{1,16}$') {
+    throw "The stored password salt has an unexpected format."
   }
-  $opensslArguments += $plainPassword
 
-  $mkpasswdArguments = @("--distribution", $DistroName, "--user", "root", "--exec", "/usr/bin/mkpasswd", "-m", "sha-512")
-  if (-not [string]::IsNullOrWhiteSpace($Salt)) {
-    $mkpasswdArguments += @("-S", $Salt)
-  }
-  $mkpasswdArguments += $plainPassword
-
+  # The password travels over stdin only, never on a command line (Windows process command lines
+  # and Linux /proc/<pid>/cmdline are readable by other processes). The salt is passed as a
+  # positional shell argument, never interpolated into the script text.
+  $opensslScript = if ($hasSalt) { '/usr/bin/openssl passwd -6 -salt $1 -stdin' } else { '/usr/bin/openssl passwd -6 -stdin' }
+  $mkpasswdScript = if ($hasSalt) { '/usr/bin/mkpasswd -m sha-512 -S $1 --stdin' } else { '/usr/bin/mkpasswd -m sha-512 --stdin' }
   $hashGenerators = @(
-    @{
-      Description = "Generate password hash with openssl in distro '$DistroName'"
-      Arguments = $opensslArguments
-      Prefix = '$6$'
-    },
-    @{
-      Description = "Generate password hash with mkpasswd in distro '$DistroName'"
-      Arguments = $mkpasswdArguments
-      Prefix = '$6$'
-    }
+    @{ Description = "Generate password hash with openssl in distro '$DistroName'"; Script = $opensslScript },
+    @{ Description = "Generate password hash with mkpasswd in distro '$DistroName'"; Script = $mkpasswdScript }
   )
 
-  foreach ($generator in $hashGenerators) {
-    try {
-      $passwordHash = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments $generator.Arguments -Description $generator.Description
-      $passwordHashText = (@($passwordHash) -join "").Trim()
-      if (-not [string]::IsNullOrWhiteSpace($passwordHashText) -and $passwordHashText.StartsWith($generator.Prefix)) {
-        return $passwordHashText
+  $plainPassword = Convert-SecureStringToPlainText -SecureString $PasswordSecure
+  try {
+    foreach ($generator in $hashGenerators) {
+      $stdinParams = @{ DistroName = $DistroName; Script = $generator.Script }
+      if ($hasSalt) {
+        $stdinParams.PositionalArguments = @($Salt)
       }
-    } catch {
-      Write-Verbose $_.Exception.Message
+      $arguments = Get-WslStdinCommandArguments @stdinParams
+      try {
+        $passwordHash = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments $arguments -Description $generator.Description -InputText $plainPassword
+        $passwordHashText = ConvertFrom-Sha512CryptOutput -Output $passwordHash
+        if ($passwordHashText) {
+          return $passwordHashText
+        }
+      } catch {
+        Write-Verbose $_.Exception.Message
+      }
     }
+  } finally {
+    $plainPassword = $null
   }
 
   throw "Could not generate a usable SHA-512 password hash in distro '$DistroName'. Install /usr/bin/openssl or /usr/bin/mkpasswd inside the distro and rerun setup."
+}
+
+function Get-WslStdinCommandArguments {
+  param(
+    [Parameter(Mandatory = $true)][string]$DistroName,
+    [Parameter(Mandatory = $true)][string]$Script,
+    [string[]]$PositionalArguments = @()
+  )
+
+  # Windows PowerShell appends CRLF when piping text to a native command. Strip the CR inside the
+  # distro so the Linux tool sees exactly the text plus a single LF.
+  $extraArguments = @($PositionalArguments | Where-Object { -not [string]::IsNullOrEmpty($_) })
+  return @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/bin/sh", "-c", ("/usr/bin/tr -d '\r' | " + $Script), "wslssh-lan") + $extraArguments
+}
+
+function ConvertFrom-Sha512CryptOutput {
+  param([AllowNull()]$Output)
+
+  $match = [regex]::Match((@($Output) -join "`n"), '\$6\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{86}')
+  if ($match.Success) {
+    return $match.Value
+  }
+
+  return $null
 }
 
 function Test-LinuxPasswordMatchesStoredHash {
@@ -684,10 +876,9 @@ function Test-LinuxPasswordMatchesStoredHash {
     [Parameter(Mandatory = $true)][securestring]$PasswordSecure
   )
 
-  $quotedLinuxUser = ConvertTo-LinuxSingleQuotedText -Text $LinuxUser
-  $readShadowCommand = "/usr/bin/getent shadow $quotedLinuxUser | /usr/bin/cut -d: -f2"
-  $shadowHash = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--user", "root", "--exec", "/bin/sh", "-lc", $readShadowCommand) -Description "Read password hash for Linux user '$LinuxUser'"
-  $shadowHashText = (@($shadowHash) -join "").Trim()
+  $shadowLines = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/usr/bin/getent", "shadow", $LinuxUser) -Description "Read password hash for Linux user '$LinuxUser'"
+  $shadowLine = @($shadowLines) | Where-Object { $_ -and $_.StartsWith("${LinuxUser}:") } | Select-Object -First 1
+  $shadowHashText = if ($shadowLine) { ($shadowLine -split ':')[1] } else { $null }
   if ([string]::IsNullOrWhiteSpace($shadowHashText) -or $shadowHashText -eq "!" -or $shadowHashText -eq "*") {
     throw "Linux user '$LinuxUser' does not have a usable password hash after setup."
   }
@@ -708,14 +899,13 @@ function Invoke-LinuxShadowPasswordHashUpdate {
     [Parameter(Mandatory = $true)][string]$ShadowHashText
   )
 
-  Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @(
-    "--distribution", $DistroName,
-    "--user", "root",
-    "--exec", "/usr/sbin/usermod",
-    "--password",
-    $ShadowHashText,
-    $LinuxUser
-  ) -Description "Apply password hash to Linux user '$LinuxUser'"
+  if ($ShadowHashText -cnotmatch '^\$6\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{86}$') {
+    throw "Refusing to apply a password hash with an unexpected format."
+  }
+
+  # chpasswd -e reads "user:hash" from stdin, so neither the hash nor the password appears in argv.
+  $arguments = Get-WslStdinCommandArguments -DistroName $DistroName -Script "/usr/sbin/chpasswd -e"
+  Invoke-NativeCommand -FilePath "wsl.exe" -Arguments $arguments -Description "Apply password hash to Linux user '$LinuxUser'" -InputText "${LinuxUser}:$ShadowHashText" | Out-Null
 }
 
 function Set-LinuxUserConfigured {
@@ -732,9 +922,9 @@ function Set-LinuxUserConfigured {
       if (-not $PSBoundParameters.ContainsKey("PasswordSecure")) {
         throw "A password must be supplied when creating Linux user '$LinuxUser'."
       }
-      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--user", "root", "--exec", "/usr/sbin/useradd", "--create-home", "--shell", "/bin/bash", "--groups", "sudo", $LinuxUser) -Description "Create Linux user '$LinuxUser'"
+      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/usr/sbin/useradd", "--create-home", "--shell", "/bin/bash", "--groups", "sudo", $LinuxUser) -Description "Create Linux user '$LinuxUser'"
     } else {
-      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--user", "root", "--exec", "/usr/sbin/usermod", "--shell", "/bin/bash", "--append", "--groups", "sudo", $LinuxUser) -Description "Refresh Linux user '$LinuxUser'"
+      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/usr/sbin/usermod", "--shell", "/bin/bash", "--append", "--groups", "sudo", $LinuxUser) -Description "Refresh Linux user '$LinuxUser'"
     }
 
     if ($PSBoundParameters.ContainsKey("PasswordSecure")) {
@@ -762,13 +952,155 @@ function Get-LinuxSshdConfigContent {
   param(
     [Parameter(Mandatory = $true)][int]$Port,
     [Parameter(Mandatory = $true)][string]$LinuxUser,
-    [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$TemplateLines
+    [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$TemplateLines,
+    [Parameter(Mandatory = $true)][bool]$PasswordAuthentication,
+    [Parameter(Mandatory = $true)][version]$OpenSshVersion
   )
 
-  return $TemplateLines | ForEach-Object {
-    $_.
+  if ($Port -lt 1 -or $Port -gt 65535) {
+    throw "SSH port $Port is out of range."
+  }
+  if (-not (Test-LinuxUserName -Name $LinuxUser)) {
+    throw "Linux user name '$LinuxUser' is invalid."
+  }
+
+  $passwordValue = if ($PasswordAuthentication) { "yes" } else { "no" }
+  # Every client reaches sshd through the relay, so sshd sees a single source address. OpenSSH 9.8+
+  # PerSourcePenalties would then lock out every LAN client after a few failures (or relay health
+  # probes), so it is disabled and per-client limits are enforced by the relay instead.
+  $supportsPerSourcePenalties = $OpenSshVersion -ge [version]"9.8"
+
+  foreach ($line in $TemplateLines) {
+    if ($line -eq "__PER_SOURCE_PENALTIES__") {
+      if ($supportsPerSourcePenalties) {
+        "PerSourcePenalties no"
+      }
+      continue
+    }
+
+    $line.
       Replace("__SSH_PORT__", $Port.ToString()).
-      Replace("__DEFAULT_LINUX_USER__", $LinuxUser)
+      Replace("__DEFAULT_LINUX_USER__", $LinuxUser).
+      Replace("__PASSWORD_AUTHENTICATION__", $passwordValue)
+  }
+}
+
+function ConvertFrom-DebianPackageVersion {
+  param([AllowEmptyString()][string]$VersionText)
+
+  if ($VersionText -match '^(?:\d+:)?(\d+)\.(\d+)') {
+    return [version]::new([int]$matches[1], [int]$matches[2])
+  }
+
+  throw "Could not parse package version '$VersionText'."
+}
+
+function Get-LinuxOpenSshVersion {
+  param([Parameter(Mandatory = $true)][string]$DistroName)
+
+  $output = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/usr/bin/dpkg-query", "-W", '-f=${Version}', "openssh-server") -Description "Read openssh-server version"
+  return ConvertFrom-DebianPackageVersion -VersionText ((@($output) -join "").Trim())
+}
+
+function Get-LinuxUserHomeDirectory {
+  param(
+    [Parameter(Mandatory = $true)][string]$DistroName,
+    [Parameter(Mandatory = $true)][string]$LinuxUser
+  )
+
+  $output = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/usr/bin/getent", "passwd", $LinuxUser) -Description "Read home directory for Linux user '$LinuxUser'"
+  $line = @($output) | Where-Object { $_ -and $_.StartsWith("${LinuxUser}:") } | Select-Object -First 1
+  $homeDirectory = if ($line) { ($line -split ':')[5] } else { $null }
+  if ([string]::IsNullOrWhiteSpace($homeDirectory) -or $homeDirectory -cnotmatch '^/[A-Za-z0-9._/-]+$' -or $homeDirectory -match '(^|/)\.\.(/|$)') {
+    throw "Linux user '$LinuxUser' has an unexpected home directory."
+  }
+
+  return $homeDirectory
+}
+
+function Get-AuthorizedKeyLines {
+  param([Parameter(Mandatory = $true)][string]$Path)
+
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+    throw "Authorized keys file was not found: $Path"
+  }
+
+  $keyPattern = '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}( [\x20-\x7E]*)?$'
+  $keyLines = [System.Collections.Generic.List[string]]::new()
+  foreach ($rawLine in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
+    $line = $rawLine.Trim()
+    if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) {
+      continue
+    }
+    if ($line -match 'PRIVATE KEY') {
+      throw "$Path contains a private key. Pass the public key file (for example id_ed25519.pub) instead."
+    }
+    if ($line -cnotmatch $keyPattern) {
+      throw "$Path contains a line that is not a plain OpenSSH public key. Key options and non-ASCII comments are not supported: $($line.Substring(0, [Math]::Min(40, $line.Length)))..."
+    }
+    $keyLines.Add($line)
+  }
+
+  if ($keyLines.Count -lt 1) {
+    throw "$Path does not contain any public keys."
+  }
+
+  return $keyLines.ToArray()
+}
+
+function Set-LinuxAuthorizedKeys {
+  param(
+    [Parameter(Mandatory = $true)][string]$DistroName,
+    [Parameter(Mandatory = $true)][string]$LinuxUser,
+    [Parameter(Mandatory = $true)][string[]]$KeyLines
+  )
+
+  foreach ($keyLine in $KeyLines) {
+    $arguments = Get-WslStdinCommandArguments -DistroName $DistroName -Script "/usr/bin/ssh-keygen -l -f -"
+    Invoke-NativeCommand -FilePath "wsl.exe" -Arguments $arguments -Description "Validate SSH public key" -InputText $keyLine | Out-Null
+  }
+
+  # Written as the Linux user (not root) so a symlink planted in ~/.ssh cannot redirect a root write.
+  $homeDirectory = Get-LinuxUserHomeDirectory -DistroName $DistroName -LinuxUser $LinuxUser
+  $authorizedKeysText = ($KeyLines -join "`n") + "`n"
+  Write-LinuxTextFile -DistroName $DistroName -Path "$homeDirectory/.ssh/authorized_keys" -Text $authorizedKeysText -DirectoryMode "700" -FileMode "600" -RunAsUser $LinuxUser
+}
+
+function Test-LinuxAuthorizedKeysPresent {
+  param(
+    [Parameter(Mandatory = $true)][string]$DistroName,
+    [Parameter(Mandatory = $true)][string]$LinuxUser
+  )
+
+  $homeDirectory = Get-LinuxUserHomeDirectory -DistroName $DistroName -LinuxUser $LinuxUser
+  try {
+    Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", $LinuxUser, "--exec", "/usr/bin/test", "-s", "$homeDirectory/.ssh/authorized_keys") -Description "Check authorized_keys for '$LinuxUser'" | Out-Null
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+function Assert-LinuxSshdEffectiveConfig {
+  param(
+    [Parameter(Mandatory = $true)][string]$DistroName,
+    [Parameter(Mandatory = $true)][string]$LinuxUser,
+    [Parameter(Mandatory = $true)][bool]$PasswordAuthentication
+  )
+
+  Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/usr/sbin/sshd", "-t") -Description "Validate sshd configuration" | Out-Null
+  $effective = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/usr/sbin/sshd", "-T", "-C", "user=$LinuxUser,host=localhost,addr=127.0.0.1") -Description "Read effective sshd configuration"
+  $expected = @{
+    passwordauthentication = if ($PasswordAuthentication) { "yes" } else { "no" }
+    pubkeyauthentication = "yes"
+    permitrootlogin = "no"
+  }
+  foreach ($key in $expected.Keys) {
+    $line = @($effective) | Where-Object { $_ -match "^$key\s" } | Select-Object -First 1
+    $actual = if ($line) { ($line -split '\s+', 2)[1].Trim() } else { "<missing>" }
+    if ($actual -ne $expected[$key]) {
+      throw "sshd effective setting '$key' is '$actual' but '$($expected[$key])' was expected. Another file in /etc/ssh/sshd_config.d may be overriding the managed drop-in."
+    }
   }
 }
 
@@ -777,7 +1109,7 @@ function Install-WslUbuntuDistro {
 
   if (Test-DistroPresent -DistroName $DistroName) {
     try {
-      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--exec", "/bin/true") -Description "Probe WSL distro '$DistroName'"
+      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--exec", "/bin/true") -Description "Probe WSL distro '$DistroName'"
       return [pscustomobject]@{
         InstalledNow = $false
         NeedsReboot = $false
@@ -820,6 +1152,8 @@ function Get-LinuxPackageInstallScriptContent {
 
   $requiredPackageTokenList = ConvertTo-LinuxPackageTokenList -PackageNames $RequiredBasePackages
   $bootstrapPackageTokenList = ConvertTo-LinuxPackageTokenList -PackageNames $BootstrapPackages
+  # A Windows checkout may have converted the template to CRLF, which /bin/sh cannot run.
+  $templateSource = $templateSource.Replace("`r`n", "`n")
   return ($templateSource.Replace("__REQUIRED_BASE_PACKAGES__", $requiredPackageTokenList).
     Replace("__BOOTSTRAP_PACKAGES__", $bootstrapPackageTokenList))
 }
@@ -838,7 +1172,7 @@ function Install-LinuxBootstrapPackages {
 
   $output = Invoke-NativeCommandWithHeartbeat `
     -FilePath "wsl.exe" `
-    -Arguments @("--distribution", $DistroName, "--user", "root", "--exec", "/bin/sh", $scriptPath) `
+    -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/bin/sh", $scriptPath) `
     -Description "Install Ubuntu bootstrap packages" `
     -HeartbeatMessage "Step 6 detail: Ubuntu package installation is still running inside WSL. Please wait..."
 
@@ -854,14 +1188,42 @@ function Initialize-LinuxBootstrapConfiguration {
     [Parameter(Mandatory = $true)][string]$DistroName,
     [Parameter(Mandatory = $true)][string]$LinuxUser,
     [Parameter(Mandatory = $true)][int]$SshPort,
-    [Parameter(Mandatory = $true)]$SecurityProfile
+    [Parameter(Mandatory = $true)]$SecurityProfile,
+    [Parameter(Mandatory = $true)][bool]$PasswordAuthentication
   )
 
-  $wslConfigText = [string]::Join([Environment]::NewLine, (Get-LinuxWslConfigContent -DefaultLinuxUser $LinuxUser -TemplateLines ([string[]]$SecurityProfile.wslConfTemplateLines)))
+  $wslConfigText = [string]::Join("`n", (Get-LinuxWslConfigContent -DefaultLinuxUser $LinuxUser -TemplateLines ([string[]]$SecurityProfile.wslConfTemplateLines))) + "`n"
   Write-LinuxTextFile -DistroName $DistroName -Path "/etc/wsl.conf" -Text $wslConfigText -FileMode "644"
 
-  $sshConfigText = [string]::Join([Environment]::NewLine, (Get-LinuxSshdConfigContent -Port $SshPort -LinuxUser $LinuxUser -TemplateLines ([string[]]$SecurityProfile.sshdTemplateLines)))
-  Write-LinuxTextFile -DistroName $DistroName -Path "/etc/ssh/sshd_config.d/99-wsl-ssh-lan.conf" -Text $sshConfigText -FileMode "644"
+  # sshd uses the first value it reads for most keywords and includes sshd_config.d/*.conf in lexical
+  # order, so the managed drop-in sorts first to take precedence over files added by other packages.
+  $sshdDropInPath = "/etc/ssh/sshd_config.d/00-wsl-ssh-lan.conf"
+  $legacySshdDropInPath = "/etc/ssh/sshd_config.d/99-wsl-ssh-lan.conf"
+  $openSshVersion = Get-LinuxOpenSshVersion -DistroName $DistroName
+  $sshConfigText = [string]::Join("`n", (Get-LinuxSshdConfigContent -Port $SshPort -LinuxUser $LinuxUser -TemplateLines ([string[]]$SecurityProfile.sshdTemplateLines) -PasswordAuthentication $PasswordAuthentication -OpenSshVersion $openSshVersion)) + "`n"
+  $previousSshConfigText = if (Test-LinuxPathPresent -DistroName $DistroName -Path $sshdDropInPath) { Read-LinuxTextFile -DistroName $DistroName -Path $sshdDropInPath } else { $null }
+  $legacyPresent = Test-LinuxPathPresent -DistroName $DistroName -Path $legacySshdDropInPath
+  $previousLegacyText = if ($legacyPresent) { Read-LinuxTextFile -DistroName $DistroName -Path $legacySshdDropInPath } else { $null }
+
+  Write-LinuxTextFile -DistroName $DistroName -Path $sshdDropInPath -Text $sshConfigText -FileMode "644"
+  if ($legacyPresent) {
+    Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/bin/rm", "-f", $legacySshdDropInPath) -Description "Remove legacy sshd drop-in" | Out-Null
+  }
+
+  try {
+    Assert-LinuxSshdEffectiveConfig -DistroName $DistroName -LinuxUser $LinuxUser -PasswordAuthentication $PasswordAuthentication
+  } catch {
+    $validationError = $_.Exception.Message
+    if ($null -ne $previousSshConfigText) {
+      Write-LinuxTextFile -DistroName $DistroName -Path $sshdDropInPath -Text $previousSshConfigText -FileMode "644"
+    } else {
+      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $DistroName, "--cd", "/", "--user", "root", "--exec", "/bin/rm", "-f", $sshdDropInPath) -Description "Remove rejected sshd drop-in" | Out-Null
+    }
+    if ($legacyPresent) {
+      Write-LinuxTextFile -DistroName $DistroName -Path $legacySshdDropInPath -Text $previousLegacyText -FileMode "644"
+    }
+    throw "The new sshd configuration was rejected and the previous one was restored. $validationError"
+  }
 }
 
 function Get-TrustedLanCandidate {
@@ -931,9 +1293,8 @@ function Test-TaskPresent {
 function Get-RelayProcessIds {
   param([Parameter(Mandatory = $true)][string]$ScriptPath)
 
-  $escapedScriptPath = [regex]::Escape($ScriptPath)
-  $processes = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    $_.CommandLine -and $_.CommandLine -match $escapedScriptPath
+  $processes = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    Test-RelayCommandLine -CommandLine $_.CommandLine -ScriptPath $ScriptPath
   }
 
   if (-not $processes) {
@@ -941,6 +1302,22 @@ function Get-RelayProcessIds {
   }
 
   return @($processes | ForEach-Object { [int]$_.ProcessId })
+}
+
+function Test-RelayCommandLine {
+  param(
+    [AllowNull()][string]$CommandLine,
+    [Parameter(Mandatory = $true)][string]$ScriptPath
+  )
+
+  if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+    return $false
+  }
+
+  # Only match processes that were started with "-File <relay script>", not any process whose
+  # command line merely mentions the path.
+  $escapedScriptPath = [regex]::Escape($ScriptPath)
+  return $CommandLine -match "(?i)\s-File\s+(`"$escapedScriptPath`"|$escapedScriptPath)(\s|$)"
 }
 
 function Stop-RelayProcesses {
@@ -957,17 +1334,180 @@ function Stop-RelayProcesses {
   }
 }
 
-function Start-RelayProcessWithoutBlocking {
-  [CmdletBinding()]
-  param([Parameter(Mandatory = $true)][string]$ScriptPath)
+function Get-WellKnownSid {
+  param([Parameter(Mandatory = $true)][System.Security.Principal.WellKnownSidType]$Type)
 
-  $existingProcessIds = @(Get-RelayProcessIds -ScriptPath $ScriptPath)
-  if ($existingProcessIds.Count -gt 0) {
-    Write-Verbose "Relay script '$ScriptPath' is already running in process id(s): $($existingProcessIds -join ', ')."
+  return [System.Security.Principal.SecurityIdentifier]::new($Type, $null)
+}
+
+function Get-WindowsAccountSid {
+  param([Parameter(Mandatory = $true)][string]$AccountName)
+
+  return ([System.Security.Principal.NTAccount]::new($AccountName)).Translate([System.Security.Principal.SecurityIdentifier])
+}
+
+function New-ProtectedDirectorySecurity {
+  param(
+    [Parameter(Mandatory = $true)][System.Security.Principal.SecurityIdentifier[]]$FullControlSids,
+    [System.Security.Principal.SecurityIdentifier[]]$ModifySids = @(),
+    [System.Security.Principal.SecurityIdentifier[]]$ReadSids = @()
+  )
+
+  $security = [System.Security.AccessControl.DirectorySecurity]::new()
+  $security.SetOwner((Get-WellKnownSid -Type BuiltinAdministratorsSid))
+  $security.SetAccessRuleProtection($true, $false)
+  $inheritance = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
+  $propagation = [System.Security.AccessControl.PropagationFlags]::None
+  $allow = [System.Security.AccessControl.AccessControlType]::Allow
+  $grants = @(
+    @{ Sids = $FullControlSids; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl },
+    @{ Sids = $ModifySids; Rights = [System.Security.AccessControl.FileSystemRights]::Modify },
+    @{ Sids = $ReadSids; Rights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute }
+  )
+  foreach ($grant in $grants) {
+    foreach ($sid in @($grant.Sids)) {
+      $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, $grant.Rights, $inheritance, $propagation, $allow))
+    }
+  }
+
+  return $security
+}
+
+function Get-InsecureAclFindings {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string[]]$TrustedWriterSids
+  )
+
+  $acl = Get-Acl -LiteralPath $Path
+  $findings = [System.Collections.Generic.List[string]]::new()
+  $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  $trustedOwners = @((Get-WellKnownSid -Type BuiltinAdministratorsSid).Value, (Get-WellKnownSid -Type LocalSystemSid).Value)
+  if ($trustedOwners -notcontains $owner) {
+    $findings.Add("$Path is owned by $owner.")
+  }
+
+  # Any right that lets an account change the file, its children, or its permissions.
+  $writeMask = [int64](
+    [System.Security.AccessControl.FileSystemRights]::WriteData -bor
+    [System.Security.AccessControl.FileSystemRights]::AppendData -bor
+    [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+    [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+    [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+    [System.Security.AccessControl.FileSystemRights]::Delete -bor
+    [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+    [System.Security.AccessControl.FileSystemRights]::TakeOwnership) -bor 0x10000000 -bor 0x40000000
+  foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+    if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+      continue
+    }
+    $rights = [int64]$rule.FileSystemRights
+    if (($rights -band $writeMask) -ne 0 -and $TrustedWriterSids -notcontains $rule.IdentityReference.Value) {
+      $findings.Add("$Path grants write access to $($rule.IdentityReference.Value).")
+    }
+  }
+
+  return $findings.ToArray()
+}
+
+function Initialize-SecureDirectory {
+  [CmdletBinding(SupportsShouldProcess = $true)]
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][System.Security.AccessControl.DirectorySecurity]$Security,
+    [Parameter(Mandatory = $true)][string[]]$TrustedWriterSids
+  )
+
+  if (-not $PSCmdlet.ShouldProcess($Path, "Create or lock down directory")) {
     return
   }
 
-  Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $ScriptPath) -WindowStyle Hidden | Out-Null
+  $trustedOwners = @((Get-WellKnownSid -Type BuiltinAdministratorsSid).Value, (Get-WellKnownSid -Type LocalSystemSid).Value)
+  if (Test-Path -LiteralPath $Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer) {
+      throw "$Path exists but is not a directory."
+    }
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      throw "$Path is a junction or symbolic link. Remove it manually and rerun setup."
+    }
+
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($trustedOwners -notcontains $owner) {
+      # Any local user can create folders under ProgramData. A folder that was not created by an
+      # administrator may already contain planted files, so ownership is taken back and the folder
+      # is emptied before anything is written into it.
+      Write-Warning "$Path was owned by $owner instead of Administrators. Taking ownership, resetting permissions and clearing its contents."
+      Invoke-NativeCommand -FilePath "takeown.exe" -Arguments @("/F", $Path, "/A") -Description "Take ownership of $Path" | Out-Null
+      $item.SetAccessControl($Security)
+      Get-ChildItem -LiteralPath $Path -Force | Remove-Item -Recurse -Force
+    }
+  } else {
+    New-Item -ItemType Directory -Path $Path | Out-Null
+  }
+
+  (Get-Item -LiteralPath $Path -Force).SetAccessControl($Security)
+
+  # Existing children (for example files written by an older version) get their explicit entries
+  # removed so they only inherit the protected directory ACL.
+  foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -Recurse)) {
+    if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      Remove-Item -LiteralPath $child.FullName -Force
+      continue
+    }
+    $childAcl = Get-Acl -LiteralPath $child.FullName
+    $childAcl.SetOwner((Get-WellKnownSid -Type BuiltinAdministratorsSid))
+    $childAcl.SetAccessRuleProtection($false, $false)
+    foreach ($rule in @($childAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+      [void]$childAcl.RemoveAccessRuleSpecific($rule)
+    }
+    Set-Acl -LiteralPath $child.FullName -AclObject $childAcl
+  }
+
+  $findings = @(Get-InsecureAclFindings -Path $Path -TrustedWriterSids $TrustedWriterSids)
+  if ($findings.Count -gt 0) {
+    throw ("Could not secure $Path. " + ($findings -join " "))
+  }
+}
+
+function Initialize-RelayDirectories {
+  param(
+    [Parameter(Mandatory = $true)][string]$ProgramDataDir,
+    [Parameter(Mandatory = $true)][string]$LogDir,
+    [Parameter(Mandatory = $true)][string]$RelayUser
+  )
+
+  $administrators = Get-WellKnownSid -Type BuiltinAdministratorsSid
+  $system = Get-WellKnownSid -Type LocalSystemSid
+  $users = Get-WellKnownSid -Type BuiltinUsersSid
+  $relayUserSid = Get-WindowsAccountSid -AccountName $RelayUser
+  $trustedWriters = @($administrators.Value, $system.Value)
+
+  # Script directory: only administrators and SYSTEM can change the relay script that the scheduled
+  # task executes. Everyone else can read it.
+  $scriptDirSecurity = New-ProtectedDirectorySecurity -FullControlSids @($administrators, $system) -ReadSids @($users)
+  Initialize-SecureDirectory -Path $ProgramDataDir -Security $scriptDirSecurity -TrustedWriterSids $trustedWriters
+
+  # Log directory: the relay runs without elevation, so its account may write logs here, but it
+  # cannot touch the script directory.
+  $logDirSecurity = New-ProtectedDirectorySecurity -FullControlSids @($administrators, $system) -ModifySids @($relayUserSid)
+  Initialize-SecureDirectory -Path $LogDir -Security $logDirSecurity -TrustedWriterSids @($trustedWriters + $relayUserSid.Value)
+}
+
+function Write-SecureRelayScript {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Content
+  )
+
+  [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+  $administrators = Get-WellKnownSid -Type BuiltinAdministratorsSid
+  $system = Get-WellKnownSid -Type LocalSystemSid
+  $findings = @(Get-InsecureAclFindings -Path $Path -TrustedWriterSids @($administrators.Value, $system.Value))
+  if ($findings.Count -gt 0) {
+    Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    throw ("The relay script was written with unsafe permissions and has been removed. " + ($findings -join " "))
+  }
 }
 
 function Get-WslConfigContent {
@@ -997,20 +1537,55 @@ function Get-FirewallRuleDisplayName {
 
 function Set-ManagedFirewallRule {
   [CmdletBinding(SupportsShouldProcess = $true)]
-  param([Parameter(Mandatory = $true)][int]$Port)
+  param(
+    [Parameter(Mandatory = $true)][int]$Port,
+    [AllowEmptyString()][string]$LocalAddress = "",
+    [AllowEmptyCollection()][string[]]$RemoteAddresses = @()
+  )
 
   $displayName = Get-FirewallRuleDisplayName -Port $Port
-  Get-NetFirewallRule -DisplayName $displayName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+  if ($PSCmdlet.ShouldProcess($displayName, "Replace Windows Firewall inbound allow rule")) {
+    Get-NetFirewallRule -DisplayName $displayName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 
-  if ($PSCmdlet.ShouldProcess($displayName, "Create Windows Firewall inbound allow rule")) {
-    New-NetFirewallRule `
-      -DisplayName $displayName `
-      -Direction Inbound `
-      -Action Allow `
-      -Profile Domain,Private `
-      -Protocol TCP `
-      -LocalPort $Port `
-      -RemoteAddress LocalSubnet | Out-Null
+    $ruleParams = @{
+      DisplayName = $displayName
+      Description = "Managed by wsl-lan-ssh setup-ubuntu-ssh.ps1. Allows LAN clients to reach the WSL SSH relay."
+      Direction = "Inbound"
+      Action = "Allow"
+      Profile = @("Domain", "Private")
+      Protocol = "TCP"
+      LocalPort = $Port
+      RemoteAddress = if (@($RemoteAddresses).Count -gt 0) { $RemoteAddresses } else { "LocalSubnet" }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LocalAddress)) {
+      $ruleParams.LocalAddress = $LocalAddress
+    }
+    New-NetFirewallRule @ruleParams | Out-Null
+  }
+}
+
+function Get-RunningWslDistros {
+  try {
+    $output = Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--list", "--running", "--quiet") -Description "List running WSL distributions"
+  } catch {
+    # wsl.exe exits non-zero when nothing is running.
+    return @()
+  }
+
+  return @($output | ForEach-Object { if ($_) { $_.Trim() } } | Where-Object { $_ })
+}
+
+function Get-PortProxyEntries {
+  $rows = Invoke-NativeCommand -FilePath "netsh.exe" -Arguments @("interface", "portproxy", "show", "v4tov4") -Description "List portproxy entries"
+  foreach ($row in $rows) {
+    if ($row -match "^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)\s+(\S+)\s+(\d+)\s*$") {
+      [pscustomobject]@{
+        ListenAddress = $matches[1]
+        ListenPort = [int]$matches[2]
+        ConnectAddress = $matches[3]
+        ConnectPort = [int]$matches[4]
+      }
+    }
   }
 }
 
@@ -1018,12 +1593,15 @@ function Remove-PortProxyForPort {
   [CmdletBinding(SupportsShouldProcess = $true)]
   param([Parameter(Mandatory = $true)][int]$ListenPort)
 
-  $rows = Invoke-NativeCommand -FilePath "netsh.exe" -Arguments @("interface", "portproxy", "show", "v4tov4") -Description "List portproxy entries"
-  foreach ($row in $rows) {
-    if ($row -match "^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+($ListenPort)\s+\d{1,3}(?:\.\d{1,3}){3}\s+\d+\s*$") {
-      if ($PSCmdlet.ShouldProcess("$($matches[1]):$ListenPort", "Delete portproxy")) {
-        Invoke-NativeCommand -FilePath "netsh.exe" -Arguments @("interface", "portproxy", "delete", "v4tov4", "listenaddress=$($matches[1])", "listenport=$ListenPort") -Description "Delete portproxy $($matches[1])`:$ListenPort"
-      }
+  # Older versions of this kit forwarded the SSH port to WSL with portproxy. Only entries that
+  # forward the managed port to the same port are removed; unrelated forwards are reported.
+  foreach ($entry in @(Get-PortProxyEntries | Where-Object { $_.ListenPort -eq $ListenPort })) {
+    if ($entry.ConnectPort -ne $ListenPort) {
+      Write-Warning "Leaving portproxy $($entry.ListenAddress):$ListenPort -> $($entry.ConnectAddress):$($entry.ConnectPort) in place because it was not created by this kit. It will conflict with the relay; remove it with netsh if it is no longer needed."
+      continue
+    }
+    if ($PSCmdlet.ShouldProcess("$($entry.ListenAddress):$ListenPort -> $($entry.ConnectAddress):$($entry.ConnectPort)", "Delete portproxy")) {
+      Invoke-NativeCommand -FilePath "netsh.exe" -Arguments @("interface", "portproxy", "delete", "v4tov4", "listenaddress=$($entry.ListenAddress)", "listenport=$ListenPort") -Description "Delete portproxy $($entry.ListenAddress):$ListenPort" | Out-Null
     }
   }
 }
@@ -1035,8 +1613,14 @@ function Get-RelayScriptContent {
     [Parameter(Mandatory = $true)][string]$DistroName,
     [Parameter(Mandatory = $true)][int]$Port,
     [Parameter(Mandatory = $true)][int]$IdleShutdownSeconds,
+    [Parameter(Mandatory = $true)][AllowEmptyString()][string]$BindAddress,
     [Parameter(Mandatory = $true)][string]$PreferredListenAddress,
-    [Parameter(Mandatory = $true)][string]$PreferredInterfaceAlias
+    [Parameter(Mandatory = $true)][string]$PreferredInterfaceAlias,
+    [Parameter(Mandatory = $true)][string]$LogPath,
+    [Parameter(Mandatory = $true)][int]$MaxConnections,
+    [Parameter(Mandatory = $true)][int]$MaxConnectionsPerIp,
+    [Parameter(Mandatory = $true)][int]$NewConnectionsPerIpPerMinute,
+    [AllowEmptyCollection()][string[]]$AllowedRemoteCidrs = @()
   )
 
   $typeDefinitionSource = Read-TextFileIfPresent -Path $TypeDefinitionTemplatePath
@@ -1049,20 +1633,50 @@ function Get-RelayScriptContent {
     throw "Relay PowerShell script template is missing: $PowerShellScriptTemplatePath"
   }
 
-  $renderedTypeDefinition = ($typeDefinitionSource.Replace("__DISTRO__", $DistroName).
-    Replace("__PORT__", $Port.ToString()).
-    Replace("__IDLE_TIMEOUT__", $IdleShutdownSeconds.ToString()).
-    Replace("__PREFERRED_ADDRESS__", (ConvertTo-TemplateTokenValue -Text $PreferredListenAddress)).
-    Replace("__PREFERRED_ALIAS__", (ConvertTo-TemplateTokenValue -Text $PreferredInterfaceAlias)).
-    Replace("__LOG_PATH__", (ConvertTo-TemplateTokenValue -Text "C:\ProgramData\WslSshLan\WslSshRelay.log")))
+  # The C# source is embedded in a single-quoted here-string, which ends at the first line that
+  # starts with '@. Such a line would let template content escape into PowerShell code.
+  if ($typeDefinitionSource -match "(?m)^'@") {
+    throw "Relay C# template must not contain a line starting with '@."
+  }
+  if ($typeDefinitionSource -match "__[A-Z_]+__") {
+    throw "Relay C# template must not contain render tokens; settings are passed through WslSshRelayOptions."
+  }
 
-  return ($relayScriptSource.Replace("__TYPE_DEFINITION__", $renderedTypeDefinition).
-    Replace("__DISTRO__", $DistroName).
-    Replace("__PORT__", $Port.ToString()).
-    Replace("__IDLE_TIMEOUT__", $IdleShutdownSeconds.ToString()).
-    Replace("__PREFERRED_ADDRESS__", (ConvertTo-TemplateTokenValue -Text $PreferredListenAddress)).
-    Replace("__PREFERRED_ALIAS__", (ConvertTo-TemplateTokenValue -Text $PreferredInterfaceAlias)).
-    Replace("__LOG_PATH__", (ConvertTo-TemplateTokenValue -Text "C:\ProgramData\WslSshLan\WslSshRelay.log")))
+  if (-not [string]::IsNullOrEmpty($BindAddress)) {
+    $parsedBindAddress = $null
+    if (-not [System.Net.IPAddress]::TryParse($BindAddress, [ref]$parsedBindAddress) -or $parsedBindAddress.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+      throw "Relay bind address '$BindAddress' is not an IPv4 address."
+    }
+  }
+  foreach ($cidr in $AllowedRemoteCidrs) {
+    if (-not (Test-Ipv4CidrText -Text $cidr)) {
+      throw "Relay allowed remote CIDR '$cidr' is invalid."
+    }
+  }
+
+  $cidrLiterals = @($AllowedRemoteCidrs | ForEach-Object { ConvertTo-PowerShellStringLiteral -Text $_ })
+  $tokens = [ordered]@{
+    "__DISTRO__" = ConvertTo-PowerShellStringLiteral -Text $DistroName
+    "__PORT__" = $Port.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    "__IDLE_TIMEOUT__" = $IdleShutdownSeconds.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    "__BIND_ADDRESS__" = ConvertTo-PowerShellStringLiteral -Text $BindAddress
+    "__PREFERRED_ADDRESS__" = ConvertTo-PowerShellStringLiteral -Text $PreferredListenAddress
+    "__PREFERRED_ALIAS__" = ConvertTo-PowerShellStringLiteral -Text $PreferredInterfaceAlias
+    "__LOG_PATH__" = ConvertTo-PowerShellStringLiteral -Text $LogPath
+    "__MAX_CONNECTIONS__" = $MaxConnections.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    "__MAX_CONNECTIONS_PER_IP__" = $MaxConnectionsPerIp.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    "__NEW_CONNECTIONS_PER_IP_PER_MINUTE__" = $NewConnectionsPerIpPerMinute.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    "__ALLOWED_REMOTE_CIDRS__" = ($cidrLiterals -join ", ")
+  }
+
+  # Values are substituted first and the C# source last, so nothing inside the C# source is ever
+  # treated as a token.
+  $rendered = $relayScriptSource
+  foreach ($token in $tokens.Keys) {
+    $rendered = $rendered.Replace($token, $tokens[$token])
+  }
+
+  return $rendered.Replace("__TYPE_DEFINITION__", $typeDefinitionSource.TrimEnd("`r", "`n"))
 }
 
 function Restore-PartialSetup {
@@ -1151,6 +1765,7 @@ if (-not (Test-IsAdministrator)) {
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $manifestPath = Join-Path $scriptRoot "manifest.json"
 $manifest = Read-JsonFile -Path $manifestPath
+Assert-ManifestValues -Manifest $manifest -ScriptRoot $scriptRoot -ProgramDataRoot $env:ProgramData
 $setupDefaultsPath = Join-Path $scriptRoot $manifest.setupDefaultsPath
 $linuxSecurityProfilePath = Join-Path $scriptRoot $manifest.linuxSecurityProfilePath
 $linuxPackageInstallTemplatePath = Join-Path $scriptRoot $manifest.linuxPackageInstallTemplatePath
@@ -1187,12 +1802,27 @@ if (-not ($manifest.PSObject.Properties.Name -contains "linuxBootstrapPackages")
   throw "manifest.json is missing 'linuxBootstrapPackages'."
 }
 $defaultLinuxUser = [string]$setupDefaults.defaultLinuxUser
+if (-not (Test-LinuxUserName -Name $defaultLinuxUser)) {
+  throw "setup-defaults.json defaultLinuxUser must match [a-z_][a-z0-9_-]{0,31}."
+}
 $linuxBootstrapPackages = [string[]]$manifest.linuxBootstrapPackages
+$authorizedKeyLines = $null
+if ($PSBoundParameters.ContainsKey("AuthorizedKeysPath")) {
+  # Validate the key file before anything on the system is changed.
+  $authorizedKeyLines = @(Get-AuthorizedKeyLines -Path $AuthorizedKeysPath)
+}
 
 $stateDir = Join-Path $scriptRoot "state"
 $statePath = Join-Path $stateDir "setup-state.json"
-$programDataDir = Split-Path -Parent $manifest.programDataScriptPath
-$programDataScriptPath = $manifest.programDataScriptPath
+$programDataScriptPath = [System.IO.Path]::GetFullPath($manifest.programDataScriptPath)
+$programDataDir = Split-Path -Parent $programDataScriptPath
+$relayLogDir = Join-Path $programDataDir "logs"
+$relayLogPath = Join-Path $relayLogDir "WslSshRelay.log"
+$relayAllowedRemoteCidrs = [string[]]@($manifest.relayAllowedRemoteCidrs | Where-Object { $_ })
+# The relay binds to one address only when the user pinned it with -ListenAddress. Otherwise it
+# listens on all IPv4 interfaces and the firewall rule limits access to the local subnet, so a DHCP
+# address change does not break the relay.
+$pinListenAddress = $PSBoundParameters.ContainsKey("ListenAddress") -and -not [string]::IsNullOrWhiteSpace($ListenAddress)
 $linuxSetupConfigPath = $manifest.linuxSetupConfigPath
 $legacyProgramDataScriptPath = Join-Path $programDataDir "Update-WslSshLan.ps1"
 $wslConfigPath = Join-Path $env:USERPROFILE ".wslconfig"
@@ -1219,7 +1849,7 @@ $distroAlreadyExists = $false
 if (-not $rebootNeeded) {
   if (Test-DistroPresent -DistroName $manifest.distroName) {
     try {
-      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $manifest.distroName, "--exec", "/bin/true") -Description "Probe WSL distro '$($manifest.distroName)'"
+      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--distribution", $manifest.distroName, "--cd", "/", "--exec", "/bin/true") -Description "Probe WSL distro '$($manifest.distroName)'"
       $distroAlreadyExists = $true
     } catch {
       Write-Verbose "Registered WSL distro '$($manifest.distroName)' is not currently usable."
@@ -1260,16 +1890,15 @@ if ([string]::IsNullOrWhiteSpace($ListenAddress)) {
   $listenConfig = $matchedCandidate
 }
 
-  $ListenAddress = $listenConfig.IPAddress
-  $ListenInterfaceAlias = $listenConfig.InterfaceAlias
+$ListenAddress = $listenConfig.IPAddress
+$ListenInterfaceAlias = $listenConfig.InterfaceAlias
+$relayBindAddress = if ($pinListenAddress) { $ListenAddress } else { "" }
 
 Write-SetupStatus -Step 2 -Message "Selecting the Windows LAN address and preparing local state."
 New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
 
 if ($rebootNeeded) {
-  New-Item -ItemType Directory -Path $programDataDir -Force | Out-Null
-  $relayScript = Get-RelayScriptContent -TypeDefinitionTemplatePath $relayTypeDefinitionTemplatePath -PowerShellScriptTemplatePath $relayPowerShellScriptTemplatePath -DistroName $manifest.distroName -Port $manifest.sshPort -IdleShutdownSeconds $manifest.relayIdleShutdownSeconds -PreferredListenAddress $ListenAddress -PreferredInterfaceAlias $ListenInterfaceAlias
-  [System.IO.File]::WriteAllText($programDataScriptPath, $relayScript, [System.Text.UTF8Encoding]::new($false))
+  # The relay script and task are only created on the post-reboot run.
   [System.IO.File]::WriteAllLines($wslConfigPath, [string[]](Get-WslConfigContent -MemoryLimit $manifest.wslMemoryLimit -VmIdleTimeoutMs $manifest.vmIdleTimeoutMs), [System.Text.UTF8Encoding]::new($false))
 
   $state = [ordered]@{
@@ -1278,7 +1907,7 @@ if ($rebootNeeded) {
     distroName = $manifest.distroName
     relayTaskName = $manifest.relayTaskName
     programDataScriptPath = $programDataScriptPath
-    programDataScriptCreated = $true
+    programDataScriptCreated = $false
     wslConfigCreated = $true
     wslConfigHadExistingFile = $wslConfigHadExistingFile
     wslConfigBackupContent = $wslConfigBackupContent
@@ -1341,8 +1970,18 @@ try {
   Set-LinuxUserConfigured @setLinuxUserParams
   Write-SetupStatus -Step 6 -Message "Installing required Ubuntu packages and writing Linux-side WSL and SSH configuration."
   Install-LinuxBootstrapPackages -DistroName $manifest.distroName -TemplatePath $linuxPackageInstallTemplatePath -RequiredBasePackages @("apt") -BootstrapPackages $linuxBootstrapPackages
-  Initialize-LinuxBootstrapConfiguration -DistroName $manifest.distroName -LinuxUser $linuxUser -SshPort $manifest.sshPort -SecurityProfile $linuxSecurityProfile
-  Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--shutdown") -Description "Apply Linux bootstrap configuration"
+
+  if ($null -ne $authorizedKeyLines) {
+    Set-LinuxAuthorizedKeys -DistroName $manifest.distroName -LinuxUser $linuxUser -KeyLines $authorizedKeyLines
+    Write-Output "Installed $($authorizedKeyLines.Count) SSH public key(s) for '$linuxUser'."
+  }
+  $authorizedKeysPresent = Test-LinuxAuthorizedKeysPresent -DistroName $manifest.distroName -LinuxUser $linuxUser
+  # Key-first policy: password login is only enabled when no key is installed yet, or when the
+  # user explicitly opts in.
+  $passwordAuthenticationEnabled = [bool]$AllowPasswordAuth -or -not $authorizedKeysPresent
+  Initialize-LinuxBootstrapConfiguration -DistroName $manifest.distroName -LinuxUser $linuxUser -SshPort $manifest.sshPort -SecurityProfile $linuxSecurityProfile -PasswordAuthentication $passwordAuthenticationEnabled
+  # Restart only the managed distro so /etc/wsl.conf applies; other distros keep running.
+  Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--terminate", $manifest.distroName) -Description "Apply Linux bootstrap configuration" | Out-Null
 
   Write-SetupStatus -Step 7 -Message "Disabling conflicting Windows SSH settings and cleaning old relay state."
   $sshdService = Get-Service sshd -ErrorAction SilentlyContinue
@@ -1370,29 +2009,62 @@ try {
 
   Remove-PortProxyForPort -ListenPort $manifest.sshPort
   Write-SetupStatus -Step 8 -Message "Rendering the relay script, writing .wslconfig, and updating the firewall rule."
-  New-Item -ItemType Directory -Path $programDataDir -Force | Out-Null
-  $relayScript = Get-RelayScriptContent -TypeDefinitionTemplatePath $relayTypeDefinitionTemplatePath -PowerShellScriptTemplatePath $relayPowerShellScriptTemplatePath -DistroName $manifest.distroName -Port $manifest.sshPort -IdleShutdownSeconds $manifest.relayIdleShutdownSeconds -PreferredListenAddress $ListenAddress -PreferredInterfaceAlias $ListenInterfaceAlias
-  [System.IO.File]::WriteAllText($programDataScriptPath, $relayScript, [System.Text.UTF8Encoding]::new($false))
+  $currentUser = Get-CurrentWindowsUser
+  Initialize-RelayDirectories -ProgramDataDir $programDataDir -LogDir $relayLogDir -RelayUser $currentUser
+  $relayScriptParams = @{
+    TypeDefinitionTemplatePath = $relayTypeDefinitionTemplatePath
+    PowerShellScriptTemplatePath = $relayPowerShellScriptTemplatePath
+    DistroName = $manifest.distroName
+    Port = $manifest.sshPort
+    IdleShutdownSeconds = $manifest.relayIdleShutdownSeconds
+    BindAddress = $relayBindAddress
+    PreferredListenAddress = $ListenAddress
+    PreferredInterfaceAlias = $ListenInterfaceAlias
+    LogPath = $relayLogPath
+    MaxConnections = $manifest.relayMaxConnections
+    MaxConnectionsPerIp = $manifest.relayMaxConnectionsPerIp
+    NewConnectionsPerIpPerMinute = $manifest.relayNewConnectionsPerIpPerMinute
+    AllowedRemoteCidrs = $relayAllowedRemoteCidrs
+  }
+  $relayScript = Get-RelayScriptContent @relayScriptParams
+  Write-SecureRelayScript -Path $programDataScriptPath -Content $relayScript
   $programDataScriptCreated = $true
 
-  [System.IO.File]::WriteAllLines($wslConfigPath, [string[]](Get-WslConfigContent -MemoryLimit $manifest.wslMemoryLimit -VmIdleTimeoutMs $manifest.vmIdleTimeoutMs), [System.Text.UTF8Encoding]::new($false))
+  $newWslConfigLines = [string[]](Get-WslConfigContent -MemoryLimit $manifest.wslMemoryLimit -VmIdleTimeoutMs $manifest.vmIdleTimeoutMs)
+  $wslConfigChanged = (Read-TextFileIfPresent -Path $wslConfigPath) -ne (($newWslConfigLines -join "`r`n") + "`r`n")
+  [System.IO.File]::WriteAllLines($wslConfigPath, $newWslConfigLines, [System.Text.UTF8Encoding]::new($false))
   $wslConfigCreated = $true
-  Set-ManagedFirewallRule -Port $manifest.sshPort
+  $firewallLocalAddress = if ($pinListenAddress) { $ListenAddress } else { "" }
+  Set-ManagedFirewallRule -Port $manifest.sshPort -LocalAddress $firewallLocalAddress -RemoteAddresses $relayAllowedRemoteCidrs
   $managedFirewallRuleChanged = $true
 
+  if ($wslConfigChanged) {
+    # .wslconfig only takes effect after the whole WSL VM restarts. Do that only when no other
+    # distro would be interrupted.
+    $otherRunningDistros = @(Get-RunningWslDistros | Where-Object { $_ -ne $manifest.distroName })
+    if ($otherRunningDistros.Count -eq 0) {
+      Invoke-NativeCommand -FilePath "wsl.exe" -Arguments @("--shutdown") -Description "Restart WSL to apply .wslconfig" | Out-Null
+    } else {
+      Write-Warning "$wslConfigPath changed, but other WSL distros are running ($($otherRunningDistros -join ', ')). Run 'wsl --shutdown' when convenient to apply it."
+    }
+  }
+
   Write-SetupStatus -Step 9 -Message "Registering and starting the Windows relay task."
-  $currentUser = Get-CurrentWindowsUser
-  $relayAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$programDataScriptPath`""
+  $relayAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$programDataScriptPath`""
   $relayBootTrigger = New-ScheduledTaskTrigger -AtStartup
   $relayBootTrigger.Delay = "PT20S"
   $relayLogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
   $relayLogonTrigger.Delay = "PT20S"
-  $relayPrincipal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType S4U -RunLevel Highest
-  $relaySettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+  # Limited by default: the relay only needs a port above 1024 and wsl.exe, neither of which
+  # requires elevation, so a compromise of the relay does not yield administrator rights.
+  $relayPrincipal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType S4U -RunLevel $manifest.relayRunLevel
+  $relaySettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
   Register-ScheduledTask -TaskName $manifest.relayTaskName -Action $relayAction -Trigger @($relayBootTrigger, $relayLogonTrigger) -Principal $relayPrincipal -Settings $relaySettings -Force | Out-Null
   $relayTaskCreated = $true
 
-  Start-RelayProcessWithoutBlocking -ScriptPath $programDataScriptPath
+  # Start through the task so the relay always runs with the task's account and run level, never
+  # inheriting this elevated setup session.
+  Start-ScheduledTask -TaskName $manifest.relayTaskName
 
   $state = [ordered]@{
     windowsUser = $currentUser
@@ -1402,8 +2074,12 @@ try {
     wslInstalledBySetup = $wslInstalledBySetup
     linuxUser = $linuxUser
     relayTaskName = $manifest.relayTaskName
+    relayRunLevel = $manifest.relayRunLevel
+    relayBindAddress = $relayBindAddress
     programDataScriptPath = $programDataScriptPath
+    relayLogPath = $relayLogPath
     linuxSetupConfigPath = $linuxSetupConfigPath
+    sshPasswordAuthentication = $passwordAuthenticationEnabled
     wslConfigCreated = $true
     wslConfigHadExistingFile = $wslConfigHadExistingFile
     wslConfigBackupContent = $wslConfigBackupContent
@@ -1422,7 +2098,17 @@ try {
   Write-Output "ListenAddress: $ListenAddress"
   Write-Output "ListenInterfaceAlias: $ListenInterfaceAlias"
   Write-Output "Distro: $($manifest.distroName)"
+  Write-Output "Relay log: $relayLogPath"
   Write-Output "SSH: ssh -p $($manifest.sshPort) $linuxUser@$ListenAddress"
+  if ($passwordAuthenticationEnabled) {
+    if ($authorizedKeysPresent) {
+      Write-Warning "SSH password login is enabled because -AllowPasswordAuth was passed. Key-only login is safer on a shared LAN."
+    } else {
+      Write-Warning "SSH password login is enabled because no public key is installed for '$linuxUser'. Rerun with -AuthorizedKeysPath <your .pub file> to switch to key-only login."
+    }
+  } else {
+    Write-Output "SSH password login is disabled; only the installed public keys can log in."
+  }
 }
 catch {
   Write-Progress -Activity "Setting up WSL Ubuntu SSH" -Status "Setup failed." -Completed

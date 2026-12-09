@@ -7,14 +7,15 @@
     "default=__DEFAULT_LINUX_USER__"
   ],
   "sshdTemplateLines": [
-    "# Derived from the current Ubuntu SSH hardening baseline",
+    "# Managed by wsl-lan-ssh setup-ubuntu-ssh.ps1. Changes are overwritten on the next setup run.",
     "Port __SSH_PORT__",
     "AddressFamily inet",
     "ListenAddress 0.0.0.0",
     "",
-    "PasswordAuthentication yes",
+    "PubkeyAuthentication yes",
+    "AuthorizedKeysFile .ssh/authorized_keys",
+    "PasswordAuthentication __PASSWORD_AUTHENTICATION__",
     "KbdInteractiveAuthentication no",
-    "PubkeyAuthentication no",
     "PermitEmptyPasswords no",
     "PermitRootLogin no",
     "AllowUsers __DEFAULT_LINUX_USER__",
@@ -26,7 +27,13 @@
     "PermitTunnel no",
     "DisableForwarding no",
     "PermitUserEnvironment no",
+    "",
     "MaxAuthTries 3",
-    "LoginGraceTime 30"
+    "LoginGraceTime 30",
+    "MaxStartups 10:30:60",
+    "MaxSessions 10",
+    "ClientAliveInterval 60",
+    "ClientAliveCountMax 3",
+    "__PER_SOURCE_PENALTIES__"
   ]
 }

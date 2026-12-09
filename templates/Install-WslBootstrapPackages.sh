@@ -1,4 +1,6 @@
 #!/bin/sh
+# Rendered by setup-ubuntu-ssh.ps1 and run as root inside the managed distro.
+# shellcheck disable=SC2016  # '${Status}' is a dpkg-query format string, not a shell expansion.
 set -eu
 
 required_base_packages="__REQUIRED_BASE_PACKAGES__"
@@ -31,4 +33,6 @@ fi
 
 echo "Installing missing Ubuntu packages: $missing_packages"
 apt-get update
+# Package names were validated against ^[a-z0-9][a-z0-9+.-]*$ before rendering; word splitting is intended.
+# shellcheck disable=SC2086
 DEBIAN_FRONTEND=noninteractive apt-get install -y $missing_packages

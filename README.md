@@ -10,31 +10,35 @@ Running `setup-ubuntu-ssh.ps1` will:
 
 - install or repair the managed `Ubuntu` WSL distro
 - create or refresh the default Linux user from `setup-defaults.json`
-- prompt for a Linux password on first bootstrap, or when you explicitly reset it
+- prompt for a Linux password on first bootstrap, or when you explicitly reset it (used for `sudo`, and for SSH only while password login is enabled)
+- install your SSH public key(s) when you pass `-AuthorizedKeysPath`
 - install required Ubuntu packages inside the managed distro, including `openssh-server`, `build-essential`, `jq`, `ripgrep`, `fd-find`, and `fzf`
 - write `/etc/wsl.conf`
-- write a managed SSH drop-in at `/etc/ssh/sshd_config.d/99-wsl-ssh-lan.conf`
-- create a Windows scheduled task named `WSL SSH Relay`
-- create a Windows firewall rule for TCP `2222`
+- write a managed SSH drop-in at `/etc/ssh/sshd_config.d/00-wsl-ssh-lan.conf` and verify the effective sshd configuration
+- create a Windows scheduled task named `WSL SSH Relay` that runs **without elevation**
+- create a Windows firewall rule for TCP `2222`, limited to the local subnet on Private/Domain networks
 - write `%USERPROFILE%\.wslconfig` with idle-friendly WSL settings
 
 The default managed SSH policy is:
 
 - port `2222`
-- password login enabled
+- public key login enabled
+- password login **disabled once a public key is installed** (enabled only until then, or with `-AllowPasswordAuth`)
 - root login disabled
 - `AllowUsers ubuntu`
-- TCP forwarding enabled for VS Code Remote-SSH
-- stream-local forwarding enabled for VS Code Remote-SSH
-- agent forwarding disabled
+- TCP and stream-local forwarding enabled for VS Code Remote-SSH
+- agent forwarding, X11 forwarding and tunnels disabled
+- `MaxAuthTries 3`, `LoginGraceTime 30`, `MaxStartups 10:30:60`
 
 ## Quick Start
 
-Run setup from an elevated PowerShell window:
+Run setup from an elevated PowerShell window and point it at your public key:
 
 ```powershell
-.\setup-ubuntu-ssh.ps1
+.\setup-ubuntu-ssh.ps1 -AuthorizedKeysPath $HOME\.ssh\id_ed25519.pub
 ```
+
+If you do not have a key yet, create one first with `ssh-keygen -t ed25519`.
 
 At the end, setup prints the SSH command to use. With default settings it will look like:
 
@@ -42,7 +46,7 @@ At the end, setup prints the SSH command to use. With default settings it will l
 ssh -p 2222 ubuntu@<host-lan-ip>
 ```
 
-If you want to pin the relay to one specific LAN IPv4:
+If you want the relay to listen on one specific LAN IPv4 only:
 
 ```powershell
 .\setup-ubuntu-ssh.ps1 -ListenAddress <your-lan-ipv4-address>
@@ -52,7 +56,7 @@ If setup is running non-interactively, pass the Linux password explicitly:
 
 ```powershell
 $linuxPassword = Read-Host -AsSecureString "Linux password"
-.\setup-ubuntu-ssh.ps1 -LinuxPassword $linuxPassword
+.\setup-ubuntu-ssh.ps1 -LinuxPassword $linuxPassword -AuthorizedKeysPath $HOME\.ssh\id_ed25519.pub
 ```
 
 To reset the Linux password later:
@@ -61,6 +65,29 @@ To reset the Linux password later:
 .\setup-ubuntu-ssh.ps1 -ResetLinuxPassword
 ```
 
+To keep password login enabled even with keys installed (not recommended on shared networks):
+
+```powershell
+.\setup-ubuntu-ssh.ps1 -AllowPasswordAuth
+```
+
+## Security model
+
+The kit opens a door from your LAN into a Linux environment running on your Windows host, so it is built to keep that door narrow and to keep the Windows host itself out of reach.
+
+- **Exposure.** Only TCP `2222` is opened, only for the Private and Domain firewall profiles, and only for the local subnet (or the CIDRs in `relayAllowedRemoteCidrs`). Public networks are never allowed.
+- **The relay is the gatekeeper.** Every connection reaches sshd through the Windows relay, so sshd sees a single source address and cannot tell clients apart. The relay therefore enforces the per-client limits and records the real client address:
+  - `relayMaxConnections` (default 16) total connections
+  - `relayMaxConnectionsPerIp` (default 4) concurrent connections per client
+  - `relayNewConnectionsPerIpPerMinute` (default 20) new connections per client per minute, which also stops a client from repeatedly cold-starting WSL
+  - `relayAllowedRemoteCidrs` (default empty, meaning the firewall's local-subnet limit applies)
+  - OpenSSH's own `PerSourcePenalties` is switched off, because with a single visible source it would lock out every client at once.
+- **No elevation at runtime.** The relay task runs as the installing user with `RunLevel Limited`. Its script lives in `C:\ProgramData\WslSshLan`, which setup owns and locks down so that only Administrators and SYSTEM can modify it. Setup refuses to reuse a folder that someone else created there. The relay may only write its logs to `C:\ProgramData\WslSshLan\logs`.
+- **Secrets stay off command lines.** The Linux password is hashed inside WSL from stdin and applied with `chpasswd -e`, so it never appears in a Windows or Linux process command line. Nothing secret is written to disk on the Windows side.
+- **Inputs are validated.** `manifest.json` values are checked (names, ports, paths, CIDRs) before anything is changed, and every value rendered into the relay script is emitted as an inert PowerShell string literal.
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
 ## Configuration
 
 Most users only need these files:
@@ -68,7 +95,7 @@ Most users only need these files:
 - `setup-defaults.json`
   - default Linux username
 - `manifest.json`
-  - distro name, SSH port, relay settings, file paths, and the Ubuntu bootstrap package list
+  - distro name, SSH port, relay settings and limits, file paths, and the Ubuntu bootstrap package list
 - `linux-security-profile.json`
   - Linux-side WSL and SSH baseline
 
@@ -78,27 +105,38 @@ Useful defaults:
 - SSH port: `2222`
 - default Linux user: `ubuntu`
 - WSL memory limit: `12GB`
+- relay run level: `Limited` (`relayRunLevel`)
+- relay idle shutdown: `300` seconds (`relayIdleShutdownSeconds`)
 - `%USERPROFILE%\.wslconfig` includes `localhostForwarding=true`
 
 ## Uninstall
 
-To remove the managed Ubuntu instance and Windows relay configuration:
+To remove the Windows relay configuration and the managed Ubuntu instance:
 
 ```powershell
 .\uninstall-ubuntu-ssh.ps1
 ```
 
-The uninstall script removes only the distro named in `manifest.json`.
-
-## Validation
-
-To run the repository consistency checks:
+Uninstall asks for confirmation before it deletes the distro, because that deletes every file inside it. Useful options:
 
 ```powershell
-.\validate-repository.ps1
+.\uninstall-ubuntu-ssh.ps1 -WhatIf                              # show what would happen
+.\uninstall-ubuntu-ssh.ps1 -KeepDistro                          # remove only the Windows side
+.\uninstall-ubuntu-ssh.ps1 -ExportPath D:\backup\ubuntu.tar     # back up the distro first
+.\uninstall-ubuntu-ssh.ps1 -Force                               # no confirmation prompt
 ```
 
-This validates the manifest, template rendering, generated relay script, and key setup assumptions.
+If a step fails, the remaining steps still run and the state file is kept so you can rerun uninstall.
+
+## Development
+
+```powershell
+.\validate-repository.ps1     # manifest, templates and security baseline checks
+.\tools\Invoke-Lint.ps1       # PSScriptAnalyzer with PSScriptAnalyzerSettings.psd1
+.\tools\Invoke-Tests.ps1      # Pester 5+ unit tests in tests\
+```
+
+The same checks, plus ShellCheck for `templates/*.sh`, run in GitHub Actions on every push and pull request. Tests that execute the real uninstall script against mocked system commands need an elevated session and are skipped otherwise. Planned work is tracked in [ROADMAP.md](ROADMAP.md).
 
 ## Common Issues
 
@@ -120,9 +158,19 @@ $linuxPassword = Read-Host -AsSecureString "Linux password"
 .\setup-ubuntu-ssh.ps1 -LinuxPassword $linuxPassword
 ```
 
+### Connections are refused or dropped
+
+Check the relay log first. It records every accepted and rejected connection with the client address:
+
+```powershell
+Get-Content C:\ProgramData\WslSshLan\logs\WslSshRelay.log -Tail 50
+```
+
+A `RejectedRateLimit` or `RejectedPerIpLimit` entry means the client hit one of the relay limits in `manifest.json`.
+
 ### SSH connects, then closes after about 15 seconds
 
-Check the Linux-side logs first:
+Check the Linux-side logs:
 
 ```powershell
 wsl.exe -d Ubuntu -u root -- journalctl -u ssh --no-pager -n 50
@@ -134,6 +182,10 @@ If you changed `%USERPROFILE%\.wslconfig`, apply it with:
 ```powershell
 wsl --shutdown
 ```
+
+### The relay task does not start WSL
+
+The relay runs without elevation by default. If WSL cannot be started from the task on your machine, set `"relayRunLevel": "Highest"` in `manifest.json` and rerun setup. The script folder stays locked down either way.
 
 ## Managed Files
 
@@ -153,11 +205,16 @@ Managed runtime paths:
 
 - `%USERPROFILE%\.wslconfig`
 - `C:\ProgramData\WslSshLan\WslSshRelay.ps1`
+- `C:\ProgramData\WslSshLan\logs\WslSshRelay.log`
+- `/etc/ssh/sshd_config.d/00-wsl-ssh-lan.conf`
 - `/var/lib/wslssh-lan/setup.json`
-- `state/setup-state.json`
+- `~/.ssh/authorized_keys` of the managed Linux user (when `-AuthorizedKeysPath` is used)
+- `state/setup-state.json` (machine-specific, never committed)
 
 ## Notes
 
 - the relay starts WSL on demand and shuts it down again after the configured idle window
 - if `%USERPROFILE%\.wslconfig` already existed before setup, the previous content is preserved and restored during uninstall or rollback
+- setup only restarts the whole WSL VM (`wsl --shutdown`) when `.wslconfig` changed and no other distro is running; otherwise it asks you to do it
 - if you want long-running jobs to survive disconnects, use `tmux` or increase `relayIdleShutdownSeconds` in `manifest.json`
+- background on the low-resource relay design: [docs/IDLE-FIX.md](docs/IDLE-FIX.md)
