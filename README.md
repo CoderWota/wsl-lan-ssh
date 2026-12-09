@@ -30,9 +30,63 @@ The default managed SSH policy is:
 - agent forwarding, X11 forwarding and tunnels disabled
 - `MaxAuthTries 3`, `LoginGraceTime 30`, `MaxStartups 10:30:60`
 
+## Running the scripts as administrator
+
+`setup-ubuntu-ssh.ps1` and `uninstall-ubuntu-ssh.ps1` change system settings (WSL, scheduled tasks, firewall, `C:\ProgramData`), so they must run in an **elevated** PowerShell window. Otherwise they stop with `Run this script from an elevated PowerShell session.` The development scripts (`validate-repository.ps1`, `tools\*.ps1`) do not need elevation.
+
+The kit is tested with Windows PowerShell 5.1, the built-in `powershell.exe`.
+
+### 1. Open an elevated PowerShell window
+
+Use any of these:
+
+- **Start menu:** type `PowerShell`, right-click **Windows PowerShell**, choose **Run as administrator**, then accept the User Account Control prompt.
+- **Win + X menu:** press **Win + X** and choose **Terminal (Admin)**. If your Windows Terminal opens PowerShell 7 by default, open a **Windows PowerShell** tab from the drop-down instead.
+- **From a normal PowerShell window:**
+
+  ```powershell
+  Start-Process powershell.exe -Verb RunAs
+  ```
+
+The window title starts with **Administrator:** when it is elevated. To check from inside the window, run this (it prints `True` when elevated):
+
+```powershell
+([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+```
+
+### 2. Go to the kit folder
+
+An elevated window usually starts in `C:\Windows\system32`. Change to the folder that contains the scripts:
+
+```powershell
+Set-Location C:\path\to\wsl-lan-ssh
+```
+
+### 3. Allow the scripts to run in this window
+
+Windows blocks `.ps1` files by default. Allow them for the current window only. This does not change the machine-wide policy, and the setting ends when you close the window:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+
+If you downloaded the kit as a zip file, also remove the "downloaded from the internet" mark once:
+
+```powershell
+Get-ChildItem -Recurse | Unblock-File
+```
+
+Another way to run a script is to bypass the policy for that one run only:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\setup-ubuntu-ssh.ps1 -AuthorizedKeysPath $HOME\.ssh\id_ed25519.pub
+```
+
+Note that `$HOME` in an elevated window is still your own profile folder, as long as you elevated with your own account. If an administrator elevated the window with a different account, pass the full path to your key instead.
+
 ## Quick Start
 
-Run setup from an elevated PowerShell window and point it at your public key:
+Open an elevated PowerShell window in the kit folder (see [Running the scripts as administrator](#running-the-scripts-as-administrator)). Then run setup and point it at your public key:
 
 ```powershell
 .\setup-ubuntu-ssh.ps1 -AuthorizedKeysPath $HOME\.ssh\id_ed25519.pub
@@ -111,7 +165,7 @@ Useful defaults:
 
 ## Uninstall
 
-To remove the Windows relay configuration and the managed Ubuntu instance:
+To remove the Windows relay configuration and the managed Ubuntu instance, run this in an elevated PowerShell window (see [Running the scripts as administrator](#running-the-scripts-as-administrator)):
 
 ```powershell
 .\uninstall-ubuntu-ssh.ps1
