@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows PowerShell 5.1 (validate, lint, tests)
+    runs-on: windows-latest
+    defaults:
+      run:
+        # The kit targets the Windows PowerShell 5.1 that ships with Windows, including its C# 5
+        # Add-Type compiler, so CI runs on the same host rather than PowerShell 7.
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install test tooling
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+          Install-Module Pester -RequiredVersion 6.3.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+
+      - name: Repository validation
+        run: .\validate-repository.ps1
+
+      - name: PSScriptAnalyzer
+        run: .\tools\Invoke-Lint.ps1
+
+      - name: Pester
+        run: .\tools\Invoke-Tests.ps1 -ResultPath "$env:RUNNER_TEMP\pester-results.xml"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pester-results
+          path: ${{ runner.temp }}/pester-results.xml
+          if-no-files-found: ignore
+
+  shell:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck templates
+        run: shellcheck --shell=sh templates/*.sh

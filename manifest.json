@@ -27,5 +27,10 @@
   "vmIdleTimeoutMs": 15000,
   "relayIdleShutdownSeconds": 300,
   "programDataScriptPath": "C:\\ProgramData\\WslSshLan\\WslSshRelay.ps1",
-  "relayTaskName": "WSL SSH Relay"
+  "relayTaskName": "WSL SSH Relay",
+  "relayRunLevel": "Limited",
+  "relayMaxConnections": 16,
+  "relayMaxConnectionsPerIp": 4,
+  "relayNewConnectionsPerIpPerMinute": 20,
+  "relayAllowedRemoteCidrs": []
 }
